@@ -8,6 +8,10 @@ import { buildPlan, DEFAULT_PREFS, RACE_TYPES, raceType, bestFromRaces, parseTim
 import { RACE_WINDOWS, nextOpening, openingSoon, openingInstant, icsFor } from "./majors";
 import { runBackfill, cooldownFor, estimate, DEFAULT_GAP_MS } from "./garminBackfill";
 import { mergeRemoteByDate, changedFields } from "./mergeRemote";
+import { inferRunType } from "./runType";
+import { currentFitness, fitnessZones, paceFor, parseClock } from "./fitness";
+import { buildSeason, LIFT } from "./season";
+import { runLabel, dayRuns, paceIn, distIn, yearSummary, yearsAvailable, phaseShort, chatRows, shortTitle } from "./history";
 import {
   pad, KM_PER_MI, toUnit, fromUnit, round, clamp, avg, sum,
   toDayKey, fromDayKey, addDays, mondayOf, dayKeyFor, lastNDays,
@@ -210,16 +214,7 @@ function findCol(headers, cands) {
   return null;
 }
 /* Garmin auto-titles runs "<Place> Running", so place names can't be trusted: "Long Island City" is not a long run. */
-function inferRunType(name, distKm, activityType) {
-  const s = String(name || "").toLowerCase();
-  if (/\brace\b|5k|10k|half|marathon/.test(s)) return "race";
-  if (/interval|repeat|\btrack\b|speed|fartlek|\d+\s*x\s*\d+/.test(s)) return "intervals";
-  if (/tempo|threshold|progression/.test(s)) return "tempo";
-  if (/long run|\blong\b(?! island)/.test(s)) return "long";
-  if (/trail/.test(s) || /trail/i.test(activityType || "")) return "trail";
-  if (distKm && distKm >= 16) return "long";
-  return "easy";
-}
+/* inferRunType comes from runType.js, shared with the server's Strava sync */
 function inferLiftType(name) {
   const s = String(name || "").toLowerCase();
   if (/push|chest|bench|shoulder/.test(s)) return "push";
@@ -275,6 +270,8 @@ function parseStravaActivities(rows, headers) {
     moving: findCol(headers, ["moving time"]),
     elapsed: findCol(headers, ["elapsed time"]),
     id: findCol(headers, ["activity id", "id"]),
+    hr: findCol(headers, ["average heart rate"]),
+    elev: findCol(headers, ["elevation gain"]),
   };
   const out = [];
   for (const r of rows) {
@@ -292,6 +289,8 @@ function parseStravaActivities(rows, headers) {
       type: inferRunType(name, distKm, type), name,
       distanceKm: round(distKm, 3),
       movingSec: numOf(r[c.moving]) ?? numOf(r[c.elapsed]),
+      paceSecPerKm: (() => { const t = numOf(r[c.moving]) ?? numOf(r[c.elapsed]); return t && distKm ? round(t / distKm, 1) : null; })(),
+      avgHr: c.hr ? numOf(r[c.hr]) : null, elevM: c.elev ? numOf(r[c.elev]) : null,
       note: "", source: "strava",
     });
   }
@@ -522,6 +521,12 @@ const CSS = `
 .hl .cell .dmark{font-size:10px;margin-top:1px;line-height:1.2;white-space:nowrap;}
 .hl .cell .dpace{font-size:10px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink);font-variant-numeric:tabular-nums;}
 .hl .cell .dpace.guide{color:var(--faint);font-style:italic;}
+.hl .cell.outside{opacity:.32;}
+.hl .cell.raceday.watching{outline-style:dashed;background:transparent;}
+.hl .cell .dtype{color:var(--soft);}
+.hl td.wklabel .ph{display:block;color:var(--soft);font-size:10px;white-space:nowrap;}
+.hl .yearsum{font-size:12.5px;color:var(--soft);margin:0 0 8px;}
+.hl .runline{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--rule-soft);}
 /* the first row of a new month gets a rule, so long ranges stay readable */
 .hl tr.newmonth td{border-top:2px solid var(--rule);}
 .hl td.wklabel{font-size:10.5px;color:var(--faint);line-height:1.3;padding:4px 4px 4px 0;vertical-align:top;}
@@ -3469,17 +3474,21 @@ function PlanChat({ settings, setSettings, planned, setPlanned }) {
       if (op.date === raceDate || op.to === raceDate || op.from === raceDate) { refused.push("race day cannot be changed"); continue; }
       if (op.op === "setDay") {
         const i = at(op.date);
+        const keepLift = op.lift === undefined || (i >= 0 && op.lift === rows[i].lift);
         const row = { date: op.date, kind: op.kind || "run", title: op.title || "Run",
           miles: op.miles ?? null, pace: null, note: op.note || "",
-          lift: op.lift ?? (i >= 0 ? rows[i].lift ?? null : null), edited: true };
+          lift: op.lift ?? (i >= 0 ? rows[i].lift ?? null : null),
+          liftNote: keepLift && i >= 0 ? rows[i].liftNote ?? null : null,
+          zone: undefined, rep: undefined, goalPace: undefined,          // re-read from the new title
+          edited: true };
         if (i >= 0) rows[i] = { ...rows[i], ...row }; else rows.push(row);
         done.push(`${op.date}: ${row.title}${row.miles ? ` ${row.miles}` : ""}${row.lift ? ` + ${row.lift}` : ""}`);
       } else if (op.op === "moveDay") {
         const a = at(op.from), b = at(op.to);
         if (a < 0) { refused.push(`nothing planned on ${op.from}`); continue; }
-        const body = (r) => ({ kind: r.kind, title: r.title, miles: r.miles, pace: r.pace, note: r.note });
+        const body = (r) => ({ kind: r.kind, title: r.title, miles: r.miles, pace: r.pace, note: r.note, zone: r.zone, rep: r.rep, goalPace: r.goalPace });
         const A = body(rows[a]);
-        const B = b >= 0 ? body(rows[b]) : { kind: "rest", title: "Rest", miles: null, pace: null, note: "" };
+        const B = b >= 0 ? body(rows[b]) : { kind: "rest", title: "Rest", miles: null, pace: null, note: "", zone: null, rep: undefined, goalPace: undefined };
         rows[a] = { ...rows[a], ...B, edited: true };
         if (b >= 0) rows[b] = { ...rows[b], ...A, edited: true };
         else rows.push({ date: op.to, ...A, edited: true });
@@ -3509,7 +3518,7 @@ function PlanChat({ settings, setSettings, planned, setPlanned }) {
     try {
       const j = await callFn("/.netlify/functions/plan-chat", {
         method: "POST",
-        body: { message, history: msgs.slice(-6), plan: (planned || []).filter((d) => d.date >= today).slice(0, 80) },
+        body: { message, history: msgs.slice(-6), plan: chatRows(planned, today, message) },
       });
       const res = j.operations?.length ? apply(j.operations) : { done: [], refused: [] };
       setMsgs([...history, { role: "coach", text: j.reply, done: res.done, refused: res.refused }]);
@@ -3561,157 +3570,169 @@ function PlanChat({ settings, setSettings, planned, setPlanned }) {
    top from the log. History reaches back as far as you have run. */
 function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
   const today = toDayKey(new Date());
-  // the soonest future race in the list is what the plan is built toward
-  // only a race you have actually entered shapes training or appears on the grid
-  const races = (settings.races || []).filter((r) => r.status === "entered" || r.date < today);
-  const target = races.filter((r) => r.date >= today && r.status === "entered")
-    .sort((a, b) => (a.date < b.date ? -1 : 1))[0] || null;
-  const race = target ? { name: target.name, date: target.date, kind: target.kind, goalTime: target.goalTime } : {};
-  const goalSec = parseGoalTime(race.goalTime);
-  const ready = !!(race.date && goalSec && race.date >= today);
-  const raceDates = useMemo(() => new Map(races.map((r) => [r.date, r])), [races]);
-  // pace is worked out from the goal when the screen is drawn, not stored in the plan, so it applies to days
-  // you set through the chat, follows the goal if you change it, and never needs the plan regenerated
-  const guide = useMemo(() => (goalSec ? paceGuide(goalSec, raceType(race.kind).miles, { races: settings.races || [], todayKey: today }) : null),
-    [goalSec, race.kind, settings.races, today]);
-  const clk = (sec) => secsToClock(Math.round((u === "km" ? sec / 1.609344 : sec)));
-  const clk5 = (sec) => secsToClock(Math.round((u === "km" ? sec / 1.609344 : sec) / 5) * 5);     // bands are shown to the nearest 5 s everywhere
+  const u = settings.distanceUnit;
+  const allRaces = settings.races || [];
+  const upcoming = useMemo(() => allRaces.filter((r) => r.date >= today).sort((a, b) => (a.date < b.date ? -1 : 1)), [allRaces, today]);
+  // the races the season is built around: what you ticked here, or by default every race you have entered
+  const planIds = settings.planRaceIds ?? upcoming.filter((r) => r.status === "entered").map((r) => r.id);
+  const togglePlan = (id) => setSettings({ ...settings, planRaceIds: planIds.includes(id) ? planIds.filter((x) => x !== id) : [...planIds, id] });
+  const endKey = `${Number(today.slice(0, 4)) + 1}-12-31`;
+  const longOnSunday = !!settings.planPrefs?.longOnSunday;
+  const setLongOnSunday = (v) => setSettings({ ...settings, planPrefs: { ...(settings.planPrefs || {}), longOnSunday: v } });
+  // every race on the Races tab shows on its day; the ones the plan is built around are outlined solid
+  const raceDates = useMemo(() => new Map(allRaces.map((r) => [r.date, r])), [allRaces]);
+  const raceMi = (r) => Number(r.distanceMi) || raceType(r.kind).miles;
+  // a date in another year says which year: the plan runs into next year, so "Dec 31" alone is ambiguous
+  const withYear = (k) => (k.slice(0, 4) === today.slice(0, 4) ? fmtDayLabel(k) : `${fmtDayLabel(k)}, ${k.slice(0, 4)}`);
+
+  /* ---- paces from your current fitness ---- */
+  const fit = useMemo(() => currentFitness(allRaces, today), [allRaces, today]);
+  const nextMarathon = upcoming.find((r) => planIds.includes(r.id) && Math.abs(raceMi(r) - 26.2) < 0.3);
+  const Z = useMemo(() => fitnessZones(fit, { goalMarathonSec: parseClock(nextMarathon?.goalTime) }), [fit, nextMarathon?.goalTime]);
+  const pace = (row) => paceFor(row, Z, u, { races: allRaces });
+
   const [pick, setPick] = useState(null);
   const [drag, setDrag] = useState(null);
   const [edit, setEdit] = useState(null);
-  const [weeksBack, setWeeksBack] = useState(8);
-  const u = settings.distanceUnit;
-
-  const prefs = { ...DEFAULT_PREFS, ...(settings.planPrefs || {}) };
-  const setPrefs = (patch) => setSettings({ ...settings, planPrefs: { ...prefs, ...patch } });
-
+  const [view, setView] = useState("now");          // "now", or a year
   const byDate = useMemo(() => new Map((planned || []).map((d) => [d.date, d])), [planned]);
   const hasPlan = (planned || []).length > 0;
+  const editedAhead = (planned || []).filter((d) => d.date >= today && d.edited).length;
 
-  /* ---- generating: run the arithmetic once, then store what it produced ---- */
-  const generate = (replace) => {
+  /* ---- writing the season: keeps the past as it was and anything you edited ---- */
+  const build = (replace) => {
     try {
-      const p = buildPlan({ todayKey: today, raceDate: race.date, raceName: race.name,
-        raceKind: race.kind, goalSeconds: goalSec, daily, settings });
-      const rows = p.weeks.flatMap((w) => w.days.map((d) => ({
-        date: d.date, kind: d.kind, title: d.title,
-        miles: d.miles ?? null, pace: d.pace ?? null, note: d.note || "",
-        lift: d.kind === "lift" ? d.title : null,
-      })));
-      // keep anything you have already edited unless you asked to replace it
-      const keep = replace ? new Map() : new Map((planned || []).filter((d) => d.edited).map((d) => [d.date, d]));
-      setPlanned(rows.map((r) => keep.get(r.date) || r).concat(
-        [...keep.values()].filter((d) => !rows.some((r) => r.date === d.date))));
-    } catch (e) { console.error("generate:", e); }
+      const rows = buildSeason({ todayKey: today, endKey, races: allRaces, planIds, longOnSunday });
+      const past = (planned || []).filter((d) => d.date < today);
+      const keep = replace ? new Map() : new Map((planned || []).filter((d) => d.date >= today && d.edited).map((d) => [d.date, d]));
+      const extra = [...keep.values()].filter((d) => !rows.some((r) => r.date === d.date));
+      setPlanned([...past, ...rows.map((r) => keep.get(r.date) || r), ...extra]);
+    } catch (e) { console.error("season:", e); }
   };
-
-  const updateDay = (date, patch) =>
-    setPlanned((planned || []).map((d) => (d.date === date ? { ...d, ...patch, edited: true } : d)));
+  // a renamed session is re-read from its new title, so a stored pace zone cannot go stale
+  const clean = (prev, next) => (prev && (prev.title !== next.title || prev.kind !== next.kind) ? { ...next, zone: undefined, rep: undefined, goalPace: undefined } : next);
+  const updateDay = (date, patch) => setPlanned((planned || []).map((d) => (d.date === date ? { ...clean(d, { ...d, ...patch }), edited: true } : d)));
   const addDay = (row) => setPlanned([...(planned || []).filter((d) => d.date !== row.date), { ...row, edited: true }]);
+  /* Swapping two run days moves the runs and leaves each day's lift where it is, so Friday's and
+     Sunday's bench sessions stay 48 hours apart when you flip the weekend. A lift-only or rest day
+     has no run to move, so that swap moves the whole day. */
   const swapDays = (a, b) => {
     if (!a || !b || a === b) return;
     const A = byDate.get(a), B = byDate.get(b);
-    const body = (x) => (x ? { kind: x.kind, title: x.title, miles: x.miles, pace: x.pace, note: x.note, lift: x.lift ?? null } : { kind: "rest", title: "Rest", miles: null, pace: null, note: "", lift: null });
+    if (!A || !B) return;
+    const RUN = ["kind", "title", "miles", "pace", "note", "zone", "rep", "goalPace"];
+    const runsOnly = A.kind === "run" && B.kind === "run";
+    const body = (x) => (runsOnly ? Object.fromEntries(RUN.map((k) => [k, x[k]])) : { ...x, date: undefined, phase: undefined });
+    const bA = body(A), bB = body(B);
     setPlanned((planned || []).map((d) =>
-      d.date === a ? { ...d, ...body(B), edited: true }
-      : d.date === b ? { ...d, ...body(A), edited: true } : d));
+      d.date === a ? { ...d, ...bB, date: a, phase: d.phase, edited: true }
+      : d.date === b ? { ...d, ...bA, date: b, phase: d.phase, edited: true } : d));
   };
 
-  /* ---- the weeks shown: history behind, plan ahead ---- */
-  const allDates = [...daily.byDay.keys()].sort();
-  const firstLogged = allDates[0] || today;
-  const planDates = (planned || []).map((d) => d.date).sort();
-  const lastDate = race.date || planDates[planDates.length - 1] || today;
-  const startFrom = (() => {
-    const wanted = addDays(mondayOf(today), -7 * weeksBack);
-    return wanted < firstLogged ? mondayOf(firstLogged) : wanted;
-  })();
-
+  /* ---- the weeks shown ---- */
+  const years = useMemo(() => yearsAvailable(daily, planned, today), [daily, planned, today]);
+  const range = useMemo(() => (view === "now"
+    ? { from: addDays(mondayOf(today), -28), to: addDays(mondayOf(today), 16 * 7 + 6) }
+    : { from: mondayOf(`${view}-01-01`), to: `${view}-12-31` }), [view, today]);
   const grid = useMemo(() => {
     const out = [];
-    for (let monday = mondayOf(startFrom); monday <= lastDate; monday = addDays(monday, 7)) {
+    for (let monday = range.from; monday <= range.to; monday = addDays(monday, 7)) {
       const days = [];
       for (let i = 0; i < 7; i++) {
         const date = addDays(monday, i);
-        if (date > lastDate) break;
         const x = daily.get(date);
-        const plan = byDate.get(date) || null;
-        const raceHere = raceDates.get(date) || null;
         const ranMi = round(toUnit(x.runKm, u), 1);
         days.push({
-          date, dow: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][fromDayKey(date).getDay()],
-          plan, race: raceHere, past: date < today, isToday: date === today,
-          ran: ranMi || null, lifted: x.hasLift,
+          date, plan: byDate.get(date) || null, race: raceDates.get(date) || null,
+          past: date < today, isToday: date === today,
+          outside: view !== "now" && !date.startsWith(String(view)),
+          runs: dayRuns(x), ran: ranMi || null, lifted: x.hasLift,
           pace: x.paceSecKm ? (u === "mi" ? x.paceSecKm * 1.609344 : x.paceSecKm) : null,
           sleep: x.sleep?.score ?? null, rhr: x.sleep?.restingHr ?? null,
           drinks: round(x.alc, 1) || 0, thc: round(x.thcMg, 1) || 0, note: x.note || "",
         });
       }
-      const plannedMi = round(sum(days.map((d) => d.plan?.miles || 0)), 1);
-      const ranMi = round(sum(days.map((d) => d.ran || 0)), 1);
-      // a long range is mostly noise if weeks with nothing in them are kept
-      if (!plannedMi && !ranMi && weeksBack > 12 && monday < mondayOf(today)) continue;
-      out.push({ monday, days, plannedMi, ranMi,
-        longPlanned: Math.max(0, ...days.map((d) => d.plan?.miles || 0)) || null,
-        longRan: Math.max(0, ...days.map((d) => d.ran || 0)) || null });
+      out.push({ monday, days,
+        plannedMi: round(sum(days.map((d) => (d.outside ? 0 : d.plan?.miles || 0))), 1),
+        ranMi: round(sum(days.map((d) => (d.outside ? 0 : d.ran || 0))), 1),
+        phase: days.map((d) => d.plan?.phase).find(Boolean) || "" });
     }
     return out;
-  }, [startFrom, lastDate, daily, byDate, u, today, weeksBack]);
+  }, [range, daily, byDate, raceDates, u, today, view]);
+  const summary = view === "now" ? null : yearSummary(daily, view, u);
+  const plannedAhead = view === "now" ? 0 : round(sum((planned || []).filter((d) => d.date >= today && d.date.startsWith(String(view))).map((d) => d.miles || 0)), 0);
 
-  const Setup = (
+  /* ---- the season panel ---- */
+  const Season = (
     <div className="panel">
-      <h2>Plan settings <span className="hint">{target ? `building toward ${target.name || raceType(target.kind).name}` : "add an upcoming race above first"}</span></h2>
+      <h2>Season plan <span className="hint">through {withYear(endKey)}</span></h2>
       <div className="body">
-        <div className="row">
-          <label className="f" style={{ width: 120 }}>Intervals ({u})
-            <input value={prefs.intervalMiles} inputMode="decimal" onChange={(e) => setPrefs({ intervalMiles: Number(e.target.value) || 4 })} />
-          </label>
-          <label className="f" style={{ width: 130 }}>Long run day
-            <select value={prefs.longRunDays[0]} onChange={(e) => { const d = Number(e.target.value); setPrefs({ longRunDays: [d, ...[0, 6, 5].filter((x) => x !== d)] }); }}>
-              <option value={0}>Sunday</option><option value={6}>Saturday</option><option value={5}>Friday</option>
+        <p className="note" style={{ marginBottom: 10, color: fit ? "var(--soft)" : HEX.alert }}>
+          {fit
+            ? <>Paces come from <b>{fit.race.name || "a race"}</b> ({fit.race.resultTime}, {withYear(fit.date)}), VDOT {Z.vdot.toFixed(1)}{fit.stale ? " — over a year old, so treat them as rough" : ""}. Add a newer result on the Races tab, including a time trial, and every pace moves with it.</>
+            : "No finished race with a time on the Races tab yet, so there are no paces. Add one result and they appear."}
+        </p>
+        {upcoming.length ? (
+          <table style={{ marginBottom: 10 }}>
+            <thead><tr><th>Race</th><th>Date</th><th className="num">Goal</th><th style={{ paddingLeft: 18 }}>On the Races tab</th><th>Plan around it</th></tr></thead>
+            <tbody>
+              {upcoming.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.name || raceType(r.kind).name} <span className="note">{round(raceMi(r), 1)} {u}</span></td>
+                  <td style={{ whiteSpace: "nowrap" }}>{withYear(r.date)}</td>
+                  <td className="num">{r.goalTime || "—"}</td>
+                  <td style={{ paddingLeft: 18 }}><span className="pill">{r.status || "entered"}</span></td>
+                  <td><input type="checkbox" checked={planIds.includes(r.id)} onChange={() => togglePlan(r.id)} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="note flag" style={{ marginBottom: 10 }}>No upcoming races on the Races tab. Add them there and they appear here, ready to plan around.</p>
+        )}
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <label className="f" style={{ width: 170 }}>Long run, outside Hal's blocks
+            <select value={longOnSunday ? "sun" : "sat"} onChange={(e) => setLongOnSunday(e.target.value === "sun")}>
+              <option value="sat">Saturday</option><option value="sun">Sunday</option>
             </select>
           </label>
+          <button className="solid" onClick={() => build(false)}>{hasPlan ? `Rebuild through ${endKey.slice(0, 4)}, keeping my edits` : `Build the plan through ${endKey.slice(0, 4)}`}</button>
+          {hasPlan && <button className="ghost" onClick={() => { if (confirm(`Replace every day from today on, including ${editedAhead} you edited?`)) build(true); }}>Start over</button>}
+          {editedAhead > 0 && <span className="note">{editedAhead} day{editedAhead === 1 ? "" : "s"} ahead edited by hand</span>}
         </div>
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="solid" onClick={() => generate(false)} disabled={!ready}>
-            {hasPlan ? "Fill in missing days" : "Generate the plan"}
-          </button>
-          {hasPlan && (
-            <button className="ghost" onClick={() => { if (confirm("Replace every planned day, including your edits?")) generate(true); }}>
-              Start over
-            </button>
-          )}
-          {hasPlan && <span className="note">{(planned || []).filter((d) => d.edited).length} day{(planned || []).filter((d) => d.edited).length === 1 ? "" : "s"} edited by hand</span>}
-        </div>
-        {!ready && (
-          <p className="note flag" style={{ marginTop: 8 }}>
-            {(settings.races || []).some((r) => r.date >= today)
-              ? "You have races on the shortlist but none marked as entered. Mark one entered on the Races tab, give it a goal time, and the plan can be generated."
-              : "Add a race on the Races tab, mark it entered and give it a goal time, and the plan appears here."}
-          </p>
-        )}
+        <p className="note" style={{ marginTop: 8, color: "var(--faint)" }}>
+          Blocks: Hal's Advanced recovery after a marathon, ten weeks into a half, Hal's 18-week Advanced programme into a marathon
+          (his Monday run moved to your Friday), and the speed week everywhere else. Rebuild after changing a race or this list; days you edited are kept.
+        </p>
       </div>
     </div>
   );
 
+  const sameRace = (d) => d.race && planIds.includes(d.race.id);
   return (
     <>
-      {Setup}
+      {Season}
       {hasPlan && <PlanChat settings={settings} setSettings={setSettings} planned={planned} setPlanned={setPlanned} />}
 
       <div className="panel">
         <h2>Calendar
-          <span className="seg" style={{ fontSize: 12 }}>
-            {[4, 8, 26, 104].map((w) => (
-              <button key={w} aria-pressed={weeksBack === w} onClick={() => setWeeksBack(w)} style={{ padding: "3px 9px", fontSize: 12 }}>
-                {w >= 104 ? "all" : w >= 26 ? "6mo" : `${w}w`}
-              </button>
+          <span className="seg yearbar" style={{ fontSize: 12 }}>
+            <button aria-pressed={view === "now"} onClick={() => setView("now")} style={{ padding: "3px 9px", fontSize: 12 }}>Now</button>
+            {years.map((y) => (
+              <button key={y} aria-pressed={view === y} onClick={() => setView(y)} style={{ padding: "3px 9px", fontSize: 12 }}>{y}</button>
             ))}
           </span>
         </h2>
         <div className="body">
+          {summary && (
+            <p className="yearsum">
+              <b>{view}</b>: {summary.runs
+                ? <>{summary.dist.toLocaleString()} {u} run over {summary.runs} runs{summary.longest ? ` · longest ${summary.longest} ${u}` : ""}{summary.races ? ` · ${summary.races} race${summary.races === 1 ? "" : "s"}` : ""}{plannedAhead ? ` · ${plannedAhead.toLocaleString()} ${u} still planned` : ""}</>
+                : plannedAhead ? `${plannedAhead.toLocaleString()} ${u} planned` : "nothing run or planned"}
+            </p>
+          )}
           <p className="note" style={{ marginBottom: 8 }}>
-            Grey is what you ran; coloured is what the plan asks for. Tap any day to edit it, or drag one onto another to swap.
+            Past days show what you ran: the kind of run, distance and pace. Days ahead show the plan and its pace. Tap any day for the detail, or drag one run onto another to swap them.
           </p>
           <div className="calwrap">
           <table className="cal">
@@ -3723,8 +3744,6 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
             <thead><tr><th />{["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => <th key={d}>{d}</th>)}<th>{u}</th></tr></thead>
             <tbody>
               {grid.map((w, wi) => {
-                const byDow = {};
-                for (const d of w.days) byDow[fromDayKey(d.date).getDay()] = d;
                 const mon = fromDayKey(w.monday);
                 const prev = wi > 0 ? fromDayKey(grid[wi - 1].monday) : null;
                 const newMonth = !prev || prev.getMonth() !== mon.getMonth();
@@ -3732,23 +3751,15 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
                   <tr key={w.monday} className={newMonth ? "newmonth" : ""}>
                     <td className="wklabel">
                       {newMonth && <b>{mon.toLocaleDateString(undefined, { month: "short" })}</b>}
-                      {(() => {
-                        // weeks to race is more use here than repeating Monday's date
-                        if (!race.date) return mon.toLocaleDateString(undefined, { day: "numeric" });
-                        const wks = Math.round((fromDayKey(race.date) - mon) / 864e5 / 7);
-                        return wks > 0 ? <span>{wks}w out</span>
-                          : wks === 0 ? <span style={{ color: HEX.alert }}>race</span>
-                          : <span style={{ color: "var(--faint)" }}>{Math.abs(wks)}w ago</span>;
-                      })()}
+                      {w.phase ? <span className="ph">{phaseShort(w.phase)}</span> : <span>{mon.getDate()}</span>}
                     </td>
-                    {[1, 2, 3, 4, 5, 6, 0].map((dow) => {
-                      const d = byDow[dow];
-                      if (!d) return <td key={dow} className="cell empty-cell" />;
-                      const canDrag = !!d.plan && !d.past;
+                    {w.days.map((d) => {
+                      const canDrag = !!d.plan && !d.past && !d.outside;
                       const hit = d.plan?.miles && d.ran ? d.ran / d.plan.miles : null;
+                      const p = !d.race && d.plan ? pace(d.plan) : null;
                       return (
-                        <td key={dow}
-                            className={`cell${d.isToday ? " today" : ""}${d.past ? " past" : ""}${drag === d.date ? " dragging" : ""}${d.race ? " raceday" : ""}`}
+                        <td key={d.date}
+                            className={`cell${d.isToday ? " today" : ""}${d.past ? " past" : ""}${drag === d.date ? " dragging" : ""}${d.race ? (sameRace(d) || d.race.date < today ? " raceday" : " raceday watching") : ""}${d.outside ? " outside" : ""}`}
                             draggable={canDrag}
                             onDragStart={canDrag ? () => setDrag(d.date) : undefined}
                             onDragOver={canDrag ? (e) => e.preventDefault() : undefined}
@@ -3756,31 +3767,30 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
                             onDragEnd={() => setDrag(null)}
                             onClick={() => { setPick(d); setEdit(null); }}>
                           <div className="dnum">{fromDayKey(d.date).getDate()}</div>
-                          {d.race && (
-                            <div className="dtitle" style={{ color: HEX.alert }}>
-                              🏁 {d.race.name ? d.race.name.slice(0, 10) : raceType(d.race.kind).name}
-                            </div>
-                          )}
-                          {d.race && (
-                            <div className="dsub" style={{ color: HEX.alert }}>
-                              {d.race.resultTime || d.race.goalTime || `${round(Number(d.race.distanceMi) || raceType(d.race.kind).miles, 1)} ${u}`}
-                            </div>
-                          )}
-                          {d.race && guide && d.race.date === race.date && <div className="dpace" style={{ color: HEX.alert }}>{clk(guide.race)}/{u}</div>}
-                          {!d.race && d.plan && (
-                            <div className="dtitle" style={{ color: d.plan.kind === "race" ? HEX.alert : d.plan.kind === "lift" ? HEX.lift : d.plan.kind === "rest" ? HEX.rest : HEX.run }}>
-                              {d.plan.kind === "rest" && !d.plan.lift ? "rest" : d.plan.miles ? `${d.plan.miles}` : "lift"}
-                              {d.plan.lift && d.plan.kind !== "lift" && <span style={{ color: HEX.lift }}>+L</span>}
-                              {d.plan.edited && <span style={{ color: "var(--navy)" }}>·</span>}
-                            </div>
-                          )}
-                          {!d.race && d.plan && <div className="dsub">{d.plan.kind === "rest" && !d.plan.lift ? "" : (d.plan.kind === "lift" ? d.plan.title : d.plan.title.replace(" run", "").replace("Race-pace", "RP"))}{d.plan.lift && d.plan.kind !== "lift" ? ` · ${d.plan.lift.replace("Lift — ", "").replace("Push — upper", "push")}` : ""}</div>}
-                          {!d.race && d.plan && guide && (() => {
-                            const pc = sessionPace(d.plan, guide, u);
-                            return pc ? <div className={`dpace${pc.source === "hal" ? "" : " guide"}`} title={`${pc.label}: ${pc.why}`}>{pc.short}</div> : null;
-                          })()}
+                          {d.race ? (
+                            <>
+                              <div className="dtitle" style={{ color: HEX.alert }}>🏁 {(d.race.name || raceType(d.race.kind).name).slice(0, 11)}</div>
+                              <div className="dsub" style={{ color: HEX.alert }}>{d.race.resultTime || d.race.goalTime || `${round(raceMi(d.race), 1)} ${u}`}</div>
+                              {!d.past && (() => { const rp = pace({ kind: "race", date: d.date, title: d.race.name }); return rp ? <div className="dpace" style={{ color: HEX.alert }}>{rp.text}/{u}</div> : null; })()}
+                            </>
+                          ) : d.plan ? (
+                            <>
+                              <div className="dtitle" style={{ color: d.plan.kind === "lift" ? HEX.lift : d.plan.kind === "rest" ? HEX.rest : HEX.run }}>
+                                {d.plan.kind === "rest" && !d.plan.lift ? "rest" : d.plan.miles ? `${d.plan.miles}` : d.plan.kind === "lift" ? "lift" : ""}
+                                {d.plan.lift && d.plan.kind !== "lift" && <span style={{ color: HEX.lift }}>+L</span>}
+                                {d.plan.edited && <span style={{ color: "var(--navy)" }}>·</span>}
+                              </div>
+                              <div className="dsub">
+                                {d.plan.kind === "rest" && !d.plan.lift ? "" : d.plan.kind === "lift" ? (d.plan.lift || d.plan.title).replace(" — ", " ") : shortTitle(d.plan.title)}
+                                {d.plan.lift && d.plan.kind !== "lift" ? ` · ${String(d.plan.lift).split(" ")[0]}` : ""}
+                              </div>
+                              {p && <div className={`dpace${p.source === "guide" ? " guide" : ""}`} title={`${p.label ? `${p.label}: ` : ""}${p.why}`}>{p.short}</div>}
+                            </>
+                          ) : d.runs.length ? (
+                            <div className="dsub dtype">{runLabel(d.runs[0])}{d.runs.length > 1 ? ` +${d.runs.length - 1}` : ""}</div>
+                          ) : null}
                           {(d.ran || d.lifted) && (
-                            <div className={`dmark ${hit == null ? "done" : hit >= 0.85 ? "done" : hit >= 0.5 ? "short" : "short"}`}>
+                            <div className={`dmark ${hit == null || hit >= 0.85 ? "done" : "short"}`}>
                               {d.ran ? `${d.ran}${d.pace ? ` · ${secsToClock(d.pace)}` : ""}` : "lift"}{d.ran && d.lifted ? "+L" : ""}
                             </div>
                           )}
@@ -3801,36 +3811,35 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
           </div>
           <div className="legend">
             <span><i style={{ background: HEX.run }} />planned</span>
-            <span><i style={{ background: HEX.rest }} />actually ran</span>
-            <span><i style={{ background: HEX.alert }} />🏁 race day</span>
-            <span>+L means a lift that day as well · × a planned session with nothing logged · a dot marks a day you edited</span>
-            {guide && <span>pace per {u}: plain = Hal's rule · <i>~ italic</i> = a guide or my estimate, not his</span>}
+            <span><i style={{ background: HEX.rest }} />what you ran: kind, then distance · pace</span>
+            <span><i style={{ background: HEX.alert }} />🏁 race (dashed: on the Races tab, not planned around)</span>
+            <span>+L a lift as well · × planned, nothing logged · a dot marks a day you edited</span>
+            {Z && <span>pace per {u}, or per rep on the track · <i>~ italic</i> = a guide, not a rule</span>}
           </div>
         </div>
       </div>
 
-      {guide && (
+      {Z && (
         <div className="panel">
-          <h2>How pace is set <span className="hint">goal {race.goalTime} · race pace {clk(guide.race)}/{u}</span></h2>
+          <h2>Your training paces <span className="hint">VDOT {Z.vdot.toFixed(1)} · from {fit.race.name || "your race"}</span></h2>
           <div className="body">
             <table>
-              <thead><tr><th>Run</th><th className="num">Pace / {u}</th><th style={{ paddingLeft: 18 }}>Where it comes from</th></tr></thead>
+              <thead><tr><th>Run</th><th className="num">Pace</th><th style={{ paddingLeft: 18 }}>Where it comes from</th></tr></thead>
               <tbody>
                 {[
-                  ["Race day and \"pace\" runs", { lo: guide.race, hi: guide.race, source: "hal" }, "Hal: a \"pace\" day is run at goal race pace. Held even; no banking time early."],
-                  ["Long runs", guide.long, guide.higdon ? "Hal: \"anywhere from 30 to 90 or more seconds per mile slower than their marathon pace\", at a pace where you can converse. He would rather you ran long runs too slow than too fast." : "A guide; Hal's rule is written for the half and the marathon."],
-                  ["Optional 3/1 finish", guide.threeOne, "Hal: the last quarter of a long run at a \"somewhat faster pace–though still not race pace\". No more than once every three weekends."],
-                  ["Easy days", guide.easy, "Hal gives no number, on purpose: \"comfortable\", \"conversational\", and after a rest day it can be faster than race pace. This is only a typical range; let your breathing decide."],
-                  ["Tuesday intervals", guide.interval, `Not part of Hal's Intermediate 2 plan, which he says has no speedwork. About 5K to 10K effort, estimated from ${guide.quality.basis}.`],
-                ].map(([label, band, why]) => {
-                  const pc = sessionPace({ title: label.startsWith("Race") ? "pace" : label.startsWith("Long") ? "long" : label.startsWith("Tuesday") ? "intervals" : "easy", kind: "run" }, guide, u);
-                  const text = label.startsWith("Optional") ? `${clk5(band.lo)}–${clk5(band.hi)}` : pc?.text;
+                  ["Easy days", { zone: "E" }, "A guide: conversational. Neither Hal nor Daniels fixes a number for easy running."],
+                  ["Long runs", { zone: "long" }, "Hal: 30 to 90 seconds a mile slower than marathon pace."],
+                  ["Marathon pace", { zone: "M" }, Z.goalMarathon ? "Your goal for the marathon you are building toward." : "What your fitness is worth over a marathon. Set a goal on the Races tab to use that instead."],
+                  ["Threshold", { zone: "T" }, "Daniels T: comfortably hard, about an hour's race effort."],
+                  ["Intervals, 800 m", { zone: "I", rep: 800 }, "Daniels I: about 3K–5K effort, equal jog recovery."],
+                  ["Reps, 400 m", { zone: "R", rep: 400 }, "Daniels R: your current mile race pace, full recovery."],
+                  ["Reps, 200 m", { zone: "R", rep: 200 }, "The same pace, over 200 m."],
+                ].map(([label, row, why]) => {
+                  const pc = pace({ kind: "run", title: label, ...row });
                   return (
                     <tr key={label}>
                       <td style={{ whiteSpace: "nowrap" }}>{label}</td>
-                      <td className="num" style={{ whiteSpace: "nowrap", fontStyle: band.source === "hal" ? "normal" : "italic", color: band.source === "hal" ? "var(--ink)" : "var(--soft)" }}>
-                        {band.source === "hal" ? "" : "~"}{text}
-                      </td>
+                      <td className="num" style={{ whiteSpace: "nowrap", fontStyle: pc?.source === "guide" ? "italic" : "normal", color: pc?.source === "guide" ? "var(--soft)" : "var(--ink)" }}>{pc ? `${pc.short}${row.rep ? "" : ` /${u}`}` : "—"}</td>
                       <td style={{ color: "var(--soft)", fontSize: 12.5, paddingLeft: 18 }}>{why}</td>
                     </tr>
                   );
@@ -3838,127 +3847,148 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
               </tbody>
             </table>
             <p className="note" style={{ marginTop: 10, color: "var(--faint)" }}>
-              Source: Hal Higdon's Intermediate 2 marathon programme and his notes on weekday pace. He prescribes two numbers: long runs and race-pace days.
-              Everything marked ~ is filled in so a plain "easy" has something to run to, and is not his. Figures use the true marathon distance of 26.2188 miles,
-              which is why a 3:30:00 goal is 8:01 a mile and not 8:00.
+              What your fitness is worth today: 5K {pace({ kind: "run", title: "5K", zone: "5K" })?.text} · 10K {pace({ kind: "run", title: "10K", zone: "10K" })?.text} · half {pace({ kind: "run", title: "half", zone: "HM" })?.text} per {u}.
+              Worked out with the Daniels–Gilbert equations; they assume you have trained for that distance, so they are a ceiling until you have.
             </p>
           </div>
         </div>
       )}
 
-      {pick && (
-        <div className="panel">
-          <h2>{fmtDayLabel(pick.date)}
-            <button className="del" onClick={() => { setPick(null); setEdit(null); }} style={{ fontSize: 13 }}>close</button>
-          </h2>
-          <div className="body">
-            {pick.race && (
-              <p className="note" style={{ marginBottom: 10, color: HEX.alert, fontSize: 14 }}>
-                <b>🏁 {pick.race.name || raceType(pick.race.kind).name}</b> · {round(Number(pick.race.distanceMi) || raceType(pick.race.kind).miles, 1)} {u}
-                {pick.race.goalTime ? ` · goal ${pick.race.goalTime}` : ""}
-                {pick.race.resultTime ? ` · ran ${pick.race.resultTime}` : ""}
-                {pick.race.notes ? ` — ${pick.race.notes}` : ""}
-              </p>
-            )}
-            {!edit ? (
-              <>
-                <div className="row" style={{ marginBottom: 10 }}>
-                  {pick.plan ? (
-                    <>
-                      <span className={`tag ${pick.plan.kind === "race" ? "run" : pick.plan.kind}`}>{pick.plan.kind}</span>
-                      <b style={{ fontSize: 15 }}>{pick.plan.title}</b>
-                      {pick.plan.miles ? <span className="note">{pick.plan.miles} {u}{pick.plan.pace ? ` at ${secsToClock(pick.plan.pace)}/${u}` : ""}</span> : null}
-                      {pick.plan.lift && pick.plan.kind !== "lift" && <span className="tag lift">+ {pick.plan.lift}</span>}
-                      <button className="ghost" onClick={() => setEdit({ ...pick.plan })}>Edit</button>
-                    </>
-                  ) : (
-                    <>
-                      <span className="note">Nothing planned for this day.</span>
-                      {pick.date >= today && <button className="ghost" onClick={() => setEdit({ date: pick.date, kind: "run", title: "Easy", miles: 5, note: "" })}>Add a session</button>}
-                    </>
-                  )}
-                </div>
-                {pick.plan?.note && <p className="note" style={{ color: "var(--ink)" }}>{pick.plan.note}</p>}
-                {(() => {
-                  const pc = guide && pick.plan ? sessionPace(pick.plan, guide, u) : null;
-                  if (!pc) return null;
-                  const faster = pick.ran && pick.pace ? Math.round(Math.round(pc.lo / 5) * 5 - pick.pace) : null;   // seconds faster than the fast end of the band as shown
-                  return (
-                    <div style={{ margin: "8px 0", padding: "8px 10px", borderLeft: `3px solid ${pc.source === "hal" ? HEX.run : "var(--rule)"}` }}>
-                      <div><b style={{ fontSize: 15 }}>{pc.source === "hal" ? "" : "~"}{pc.text} / {u}</b> <span className="pill">{pc.label}</span></div>
-                      <p className="note" style={{ margin: "4px 0 0" }}>{pc.why}</p>
-                      {pc.type === "long" && pick.plan.miles >= 13 && !pick.past && (
-                        <p className="note" style={{ margin: "4px 0 0" }}>
-                          Optional 3/1: the last {Math.round(pick.plan.miles / 4)} {u} a touch faster, {clk5(guide.threeOne.lo)}–{clk5(guide.threeOne.hi)}, still slower than race pace.
-                        </p>
-                      )}
-                      {pick.ran && pick.pace && pc.type !== "quality" && (
-                        <p className="note" style={{ margin: "4px 0 0", color: faster > 15 && pc.type === "long" ? HEX.lift : "var(--soft)" }}>
-                          You ran {secsToClock(pick.pace)} / {u}.
-                          {pc.type === "long" && faster > 15 ? ` That is ${faster} s faster than Hal's band allows for a long run; he would rather you ran it too slow than too fast.` : ""}
-                        </p>
-                      )}
-                    </div>
-                  );
-                })()}
-                <div className="divline" />
-                <div className="grid4" style={{ gap: 12 }}>
-                  <Stat v={pick.ran ? `${pick.ran} ${u}` : pick.lifted ? "lift" : pick.past ? "nothing" : "—"}
-                        l={pick.past ? "what you did" : "logged so far"} color={pick.ran ? HEX.run : HEX.rest}
-                        sub={pick.pace ? `${secsToClock(pick.pace)}/${u}` : ""} />
-                  <Stat v={pick.sleep ?? null} l="slept" color={HEX.sleep} />
-                  <Stat v={pick.rhr ?? null} l="resting HR" color={HEX.rhr} />
-                  <Stat v={pick.drinks || pick.thc ? [pick.drinks ? `${pick.drinks} drinks` : null, pick.thc ? `${pick.thc} mg` : null].filter(Boolean).join(", ") : "clean"}
-                        l="that day" color={pick.drinks > 4.5 || pick.thc > 5 ? HEX.alert : HEX.rest} />
-                </div>
-                {pick.note && <p className="note" style={{ marginTop: 10 }}>{pick.note}</p>}
-              </>
-            ) : (
-              <>
-                <div className="row">
-                  <label className="f" style={{ width: 108 }}>Type
-                    <select value={edit.kind} onChange={(e) => setEdit({ ...edit, kind: e.target.value })}>
-                      <option value="run">Run</option><option value="lift">Lift</option><option value="rest">Rest</option>
-                    </select>
-                  </label>
-                  <label className="f" style={{ flex: 1, minWidth: 140 }}>Session
-                    <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} />
-                  </label>
-                  <label className="f" style={{ width: 90 }}>{u}
-                    <input value={edit.miles ?? ""} inputMode="decimal" onChange={(e) => setEdit({ ...edit, miles: e.target.value === "" ? null : Number(e.target.value) })} />
-                  </label>
-                </div>
-                <div className="row" style={{ marginTop: 10 }}>
-                  <label className="f" style={{ flex: 1, minWidth: 180 }}>Lift as well <span style={{ color: "var(--faint)" }}>(leave blank for none)</span>
-                    <input value={edit.lift ?? ""} placeholder="Push — upper" onChange={(e) => setEdit({ ...edit, lift: e.target.value || null })} />
-                  </label>
-                  <div className="chips" style={{ paddingBottom: 4 }}>
-                    {["Push — upper", "Pull & legs", ""].map((x) => (
-                      <button key={x || "none"} className="tchip" aria-pressed={(edit.lift || "") === x}
-                              onClick={() => setEdit({ ...edit, lift: x || null })}>{x || "none"}</button>
-                    ))}
+      {pick && (() => {
+        const plan = byDate.get(pick.date) || null;
+        const p = plan ? pace(plan) : null;
+        const runPace = (s) => paceIn(s, u);
+        const slowEnd = Z ? Math.round(Z.long.lo * (u === "km" ? 1 / 1.609344 : 1) / 5) * 5 : null;
+        return (
+          <div className="panel">
+            <h2>{fmtDayLabel(pick.date)} {plan?.phase && <span className="hint">{plan.phase}</span>}
+              <button className="del" onClick={() => { setPick(null); setEdit(null); }} style={{ fontSize: 13 }}>close</button>
+            </h2>
+            <div className="body">
+              {pick.race && (
+                <p className="note" style={{ marginBottom: 10, color: HEX.alert, fontSize: 14 }}>
+                  <b>🏁 {pick.race.name || raceType(pick.race.kind).name}</b> · {round(raceMi(pick.race), 1)} {u}
+                  {pick.race.goalTime ? ` · goal ${pick.race.goalTime}` : ""}{pick.race.resultTime ? ` · ran ${pick.race.resultTime}` : ""}
+                  {!planIds.includes(pick.race.id) && pick.race.date >= today ? " · not planned around (tick it in the Season panel)" : ""}
+                </p>
+              )}
+              {!edit ? (
+                <>
+                  <div className="row" style={{ marginBottom: 10 }}>
+                    {plan ? (
+                      <>
+                        <span className={`tag ${plan.kind === "race" ? "run" : plan.kind}`}>{plan.kind}</span>
+                        <b style={{ fontSize: 15 }}>{plan.title}</b>
+                        {plan.miles ? <span className="note">{plan.miles} {u}</span> : null}
+                        {plan.lift && plan.kind !== "lift" && <span className="tag lift">+ {plan.lift}</span>}
+                        <button className="ghost" onClick={() => setEdit({ ...plan })}>Edit</button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="note">Nothing planned for this day.</span>
+                        {pick.date >= today && <button className="ghost" onClick={() => setEdit({ date: pick.date, kind: "run", title: "Easy", miles: 4, note: "" })}>Add a session</button>}
+                      </>
+                    )}
                   </div>
-                </div>
-                <label className="f" style={{ marginTop: 10 }}>Note
-                  <textarea rows={2} value={edit.note || ""} onChange={(e) => setEdit({ ...edit, note: e.target.value })} />
-                </label>
-                <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
-                  <button className="solid" onClick={() => {
-                    if (byDate.has(edit.date)) updateDay(edit.date, edit); else addDay(edit);
-                    setEdit(null); setPick(null);
-                  }}>Save</button>
-                  <button className="ghost" onClick={() => setEdit(null)}>Cancel</button>
-                  {byDate.has(edit.date) && (
-                    <button className="danger" onClick={() => { setPlanned((planned || []).filter((d) => d.date !== edit.date)); setEdit(null); setPick(null); }}>
-                      Remove from plan
-                    </button>
+                  {p && (
+                    <div style={{ margin: "8px 0", padding: "8px 10px", borderLeft: `3px solid ${p.source === "guide" ? "var(--rule)" : HEX.run}` }}>
+                      <div><b style={{ fontSize: 15 }}>{p.short}{/per /.test(p.text) ? "" : ` / ${u}`}</b> {p.label && <span className="pill">{p.label}</span>}</div>
+                      <p className="note" style={{ margin: "4px 0 0" }}>{p.why}</p>
+                    </div>
                   )}
-                </div>
-              </>
-            )}
+                  {plan?.note && <p className="note" style={{ color: "var(--ink)" }}>{plan.note}</p>}
+                  {plan?.lift && (
+                    <p className="note" style={{ color: "var(--ink)" }}>
+                      <span className="tag lift">lift</span> <b>{plan.lift}</b>{plan.liftNote ? ` — ${plan.liftNote}` : ""}
+                    </p>
+                  )}
+                  {pick.runs.length > 0 && (
+                    <>
+                      <div className="divline" />
+                      {pick.runs.map((s) => {
+                        const rp = runPace(s);
+                        const tooFast = p?.zone === "long" && rp && slowEnd && slowEnd - rp > 15;
+                        return (
+                          <div key={s.id} className="runline">
+                            <span className="tag run">{runLabel(s)}</span>
+                            <b>{s.name || "Run"}</b>
+                            <span className="note">
+                              {round(distIn(s, u), 2)} {u}
+                              {s.movingSec ? ` · ${secsToClock(s.movingSec)}` : ""}
+                              {rp ? ` · ${secsToClock(rp)}/${u}` : ""}
+                              {s.avgHr ? ` · ${Math.round(s.avgHr)} bpm` : ""}
+                              {s.elevM ? ` · ${Math.round(u === "mi" ? s.elevM * 3.28084 : s.elevM)} ${u === "mi" ? "ft" : "m"} climb` : ""}
+                            </span>
+                            {tooFast && <span className="note" style={{ color: HEX.lift }}>faster than Hal's long-run band ({secsToClock(slowEnd)} or slower)</span>}
+                          </div>
+                        );
+                      })}
+                    </>
+                  )}
+                  <div className="divline" />
+                  <div className="grid4" style={{ gap: 12 }}>
+                    <Stat v={pick.ran ? `${pick.ran} ${u}` : pick.lifted ? "lift" : pick.past ? "nothing" : "—"}
+                          l={pick.past ? "what you did" : "logged so far"} color={pick.ran ? HEX.run : HEX.rest}
+                          sub={pick.pace ? `${secsToClock(pick.pace)}/${u}` : ""} />
+                    <Stat v={pick.sleep ?? null} l="slept" color={HEX.sleep} />
+                    <Stat v={pick.rhr ?? null} l="resting HR" color={HEX.rhr} />
+                    <Stat v={pick.drinks || pick.thc ? [pick.drinks ? `${pick.drinks} drinks` : null, pick.thc ? `${pick.thc} mg` : null].filter(Boolean).join(", ") : "clean"}
+                          l="that day" color={pick.drinks > 4.5 || pick.thc > 5 ? HEX.alert : HEX.rest} />
+                  </div>
+                  {pick.note && <p className="note" style={{ marginTop: 10 }}>{pick.note}</p>}
+                </>
+              ) : (
+                <>
+                  <div className="row">
+                    <label className="f" style={{ width: 108 }}>Type
+                      <select value={edit.kind} onChange={(e) => setEdit({ ...edit, kind: e.target.value })}>
+                        <option value="run">Run</option><option value="lift">Lift</option><option value="rest">Rest</option>
+                      </select>
+                    </label>
+                    <label className="f" style={{ flex: 1, minWidth: 140 }}>Session
+                      <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} />
+                    </label>
+                    <label className="f" style={{ width: 90 }}>{u}
+                      <input value={edit.miles ?? ""} inputMode="decimal" onChange={(e) => setEdit({ ...edit, miles: e.target.value === "" ? null : Number(e.target.value) })} />
+                    </label>
+                  </div>
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <label className="f" style={{ flex: 1, minWidth: 180 }}>Lift as well <span style={{ color: "var(--faint)" }}>(blank for none)</span>
+                      <input value={edit.lift ?? ""} onChange={(e) => setEdit({ ...edit, lift: e.target.value || null })} />
+                    </label>
+                    <div className="chips" style={{ paddingBottom: 4 }}>
+                      {[["Upper — full", LIFT.upperFull], ["Upper — short", LIFT.upperShort], ["Lower", LIFT.lower], ["none", null]].map(([label, preset]) => (
+                        <button key={label} className="tchip" aria-pressed={(edit.lift || "none") === (preset ? preset.lift : "none")}
+                                onClick={() => setEdit({ ...edit, lift: preset ? preset.lift : null, liftNote: preset ? preset.liftNote : null })}>{label}</button>
+                      ))}
+                    </div>
+                  </div>
+                  {edit.lift && (
+                    <label className="f" style={{ marginTop: 10 }}>What the lift is
+                      <input value={edit.liftNote || ""} onChange={(e) => setEdit({ ...edit, liftNote: e.target.value })} />
+                    </label>
+                  )}
+                  <label className="f" style={{ marginTop: 10 }}>Note
+                    <textarea rows={2} value={edit.note || ""} onChange={(e) => setEdit({ ...edit, note: e.target.value })} />
+                  </label>
+                  <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
+                    <button className="solid" onClick={() => {
+                      if (byDate.has(edit.date)) updateDay(edit.date, edit); else addDay(edit);
+                      setEdit(null); setPick(null);
+                    }}>Save</button>
+                    <button className="ghost" onClick={() => setEdit(null)}>Cancel</button>
+                    {byDate.has(edit.date) && (
+                      <button className="danger" onClick={() => { setPlanned((planned || []).filter((d) => d.date !== edit.date)); setEdit(null); setPick(null); }}>
+                        Remove from plan
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </>
   );
 }

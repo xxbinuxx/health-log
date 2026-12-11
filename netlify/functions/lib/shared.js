@@ -1,4 +1,5 @@
 // Bits shared by the Strava functions.
+import { inferRunType } from "../../../runType.js";
 import { createClient } from "@supabase/supabase-js";
 
 export const env = (n) => process.env[n] || "";
@@ -52,16 +53,7 @@ export async function freshToken(db, row) {
 const KM_PER_MI = 1.609344;
 const round = (n, d = 1) => (n == null || isNaN(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 
-function inferRunType(name, distKm, sportType) {
-  const s = String(name || "").toLowerCase();
-  if (/\brace\b|5k|10k|half|marathon/.test(s)) return "race";
-  if (/interval|repeat|\btrack\b|speed|fartlek|\d+\s*x\s*\d+/.test(s)) return "intervals";
-  if (/tempo|threshold|progression/.test(s)) return "tempo";
-  if (/long run|\blong\b(?! island)/.test(s)) return "long";
-  if (/trail/.test(s) || /trail/i.test(sportType || "")) return "trail";
-  if (distKm && distKm >= 16) return "long";
-  return "easy";
-}
+/* the run-type rules live in one file, shared with the browser's activities.csv import */
 
 export const isRun = (t) => /run|jog|trail|treadmill/i.test(t || "");
 /* Strava's own gym activity types, so lifts stop needing to be logged by hand. */
@@ -125,11 +117,16 @@ export function toSession(a) {
   return {
     id: `strava-${a.id}`,
     date, ts, kind: "run",
-    type: inferRunType(name, distKm, a.sport_type || a.type),
+    type: inferRunType(name, distKm, a.sport_type || a.type, a.workout_type),
     name,
     distanceKm: round(distKm, 3),
     movingSec,
     paceSecPerKm: movingSec && distKm ? round(movingSec / distKm, 1) : null,
+    // what the calendar shows for a past run; Strava sends these in the same list, so they cost nothing
+    workoutType: a.workout_type ?? null,
+    avgHr: a.average_heartrate ?? null, maxHr: a.max_heartrate ?? null,
+    elevM: a.total_elevation_gain ?? null, elapsedSec: a.elapsed_time ?? null,
+    startLocal: local.length >= 16 ? local.slice(11, 16) : null,
     note: "", source: "strava",
   };
 }
@@ -149,7 +146,12 @@ export async function mergeSessions(db, userId, incoming) {
   });
   const byId = new Map(kept.map((s) => [s.id, s]));
   let added = 0;
-  for (const s of enriched) { if (!byId.has(s.id)) added++; byId.set(s.id, { ...byId.get(s.id), ...s }); }
+  // a re-pull refreshes what Strava knows but never blanks a note you added (incoming notes are always empty)
+  for (const s of enriched) {
+    const prev = byId.get(s.id);
+    if (!prev) added++;
+    byId.set(s.id, { ...prev, ...s, note: s.note || prev?.note || "" });
+  }
   const { error } = await db.from("hl_store").upsert(
     { user_id: userId, key, value: [...byId.values()], updated_at: new Date().toISOString() },
     { onConflict: "user_id,key" }

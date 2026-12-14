@@ -9,7 +9,7 @@ import { RACE_WINDOWS, nextOpening, openingSoon, openingInstant, icsFor } from "
 import { runBackfill, cooldownFor, estimate, DEFAULT_GAP_MS } from "./garminBackfill";
 import { mergeRemoteByDate, changedFields } from "./mergeRemote";
 import { inferRunType } from "./runType";
-import { DEFAULT_ACCOUNTS, chaseBalances, positionsFrom, mergeBalances, series, latest, changeOver, newAccountId, combine, tradingDay, participantStatement } from "./money";
+import { DEFAULT_ACCOUNTS, chaseBalances, positionsFrom, mergeBalances, series, latest, changeOver, newAccountId, combine, tradingDay, participantStatement, etradeActivity, mergeTxns, replay, weeklyHistory } from "./money";
 import { DEFAULT_DAYS, LIFT_TYPES as LIFT_TYPES_DAY, historyFor, bests, workoutsFrom, exerciseNames, startWorkout, exerciseDraft, finishWorkout, reopenWorkout, newId } from "./lifting";
 import { currentFitness, fitnessZones, paceFor, parseClock } from "./fitness";
 import { buildSeason, LIFT } from "./season";
@@ -34,7 +34,7 @@ const KEYS = {
   lifts: "hl2:lifts", days: "hl2:days", spend: "hl2:spend", plan: "hl2:plan", wellness: "hl2:wellness", settings: "hl2:settings",
   liftDays: "hl2:liftDays", liftDraft: "hl2:liftDraft",
   // net worth: accounts and balances are yours (the browser writes them); prices and priced balances are the server's
-  accounts: "hl2:accounts", balances: "hl2:balances", pricedBalances: "hl2:pricedBalances", prices: "hl2:prices",
+  accounts: "hl2:accounts", balances: "hl2:balances", pricedBalances: "hl2:pricedBalances", prices: "hl2:prices", weekly: "hl2:weekly",
 };
 
 /* ================================================================== */
@@ -606,7 +606,17 @@ async function callFn(path, { method = "GET", body } = {}) {
    actually predicts how you run? Every correlation here is computed from your own days,
    and every one is labelled with how many days it rests on, because thirty points will
    produce a convincing-looking r that means nothing. */
-function WellnessDash({ wellness, sleep, sessions, doses, days, settings, range }) {
+/* Where a view tab points to the place its data comes in. One line, with a button straight there. */
+function DataPointer({ children, goData, section, label }) {
+  return (
+    <div className="panel"><div className="body" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", padding: "10px 14px" }}>
+      <span className="note" style={{ flex: 1, minWidth: 200 }}>{children}</span>
+      {goData && <button className="ghost" style={{ padding: "3px 10px", fontSize: 12 }} onClick={() => goData(section)}>{label}</button>}
+    </div></div>
+  );
+}
+
+function WellnessDash({ wellness, sleep, sessions, doses, days, settings, range, goData }) {
   const daily = useDaily({ doses, sleep, sessions, days, settings });
   const today = toDayKey(new Date());
   const span = lastNDays(range, today);
@@ -663,11 +673,13 @@ function WellnessDash({ wellness, sleep, sessions, doses, days, settings, range 
 
   return (
     <>
-      <GarminPanel />
+      <DataPointer goData={goData} section="connections" label="Garmin settings">
+        {(() => { const d = [...(wellness || [])].map((w) => w.date).sort().pop(); return d ? <>Latest Garmin day: <b>{fmtDayLabel(d)}</b>. Syncing, the history pull and the connection test are in Data → Connections.</> : "Garmin isn't connected yet. Connect it and run a sync in Data → Connections."; })()}
+      </DataPointer>
 
       {nothing ? (
         <div className="panel"><div className="body">
-          <p className="empty">Nothing from Garmin yet. Connect it above, run a sync, and steps, stress, HRV and sleep stages appear here.</p>
+          <p className="empty">Nothing from Garmin yet. Connect it in Data → Connections, run a sync, and steps, stress, HRV and sleep stages appear here.</p>
         </div></div>
       ) : (
         <>
@@ -3140,10 +3152,54 @@ function LiftingTab({ lifts, setLifts, liftDays, setLiftDays, draft, setDraft, s
 /* ================================================================== */
 
 const usd = (v) => (v == null ? "—" : `${v < 0 ? "−" : ""}$${Math.abs(Math.round(v)).toLocaleString()}`);
-const SOURCE = { "chase-csv": "from a Chase file", priced: "priced at the close", manual: "typed", "positions-file": "from a positions file", statement: "from a plan statement" };
+const SOURCE = { "chase-csv": "from a Chase file", priced: "priced at the close", manual: "typed", "positions-file": "from a positions file", "broker-value": "the broker's account value", statement: "from a plan statement", rebuilt: "rebuilt from transactions" };
 const ACCT_COLORS = ["#0072B2", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#D55E00"];
 
-function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, prices, refreshServer }) {
+/* Transactions on an account: what the replay says it holds, and building its weekly history.
+   Weekly closes are fetched one ticker per request, 13 seconds apart, for the free tier. */
+function TxnHistoryBlock({ a, weekly, busy, setBusy, setMsg, addBalances, refreshServer }) {
+  const r = useMemo(() => replay(a.transactions || []), [a.transactions]);
+  const need = r.tickers.filter((t) => !weekly?.[t]?.closes);
+  const build = async () => {
+    let w = weekly || {};
+    const done = [], failed = [];
+    try {
+      for (let i = 0; i < need.length; i++) {
+        setBusy(`${a.name}: weekly prices for ${need[i]} (${i + 1} of ${need.length})${i ? " — pausing between requests for the free tier" : ""}`);
+        if (i) await new Promise((res) => setTimeout(res, 13000));
+        const x = await callFn(`/.netlify/functions/prices-sync?weekly=${encodeURIComponent(need[i])}`);
+        if (x.premium) { setMsg({ ok: false, text: `The price service says weekly history needs a paid plan, so the past can't be rebuilt this way for free. (${x.error})` }); return; }
+        if (x.rateLimited) { failed.push(`${need[i]} (the day's free requests are used up: press Build again tomorrow to carry on)`); break; }
+        (x.weeks ? done : failed).push(x.weeks ? need[i] : `${need[i]}: ${x.error}`);
+      }
+      const fresh = await refreshServer();
+      w = fresh?.weekly || w;
+      const h = weeklyHistory(a.transactions, w);
+      if (h.points.length) addBalances(h.points.map((p) => ({ date: p.date, accountId: a.id, value: p.value, source: "rebuilt", estimated: true })), `${a.name}: ${h.points.length} weekly values rebuilt from ${fmtDayLabel(h.points[0].date)}, ${h.points[0].date.slice(0, 4)}`);
+      if (failed.length || h.skipped.length) setMsg({ ok: false, text: `${h.points.length} weeks rebuilt.${failed.length ? ` Not priced: ${failed.join("; ")}.` : ""}${h.skipped.length ? ` ${h.skipped.length} week${h.skipped.length === 1 ? "" : "s"} left out because a holding had no price (${[...new Set(h.skipped.flatMap((x) => x.missing))].join(", ")}).` : ""}` });
+    } catch (e) { setMsg({ ok: false, text: String(e.message || e) }); }
+    finally { setBusy(""); }
+  };
+  const held = Object.entries(r.end.shares);
+  return (
+    <div className="liftcard" style={{ marginBottom: 10 }}>
+      <p className="note" style={{ color: "var(--ink)", margin: 0 }}>
+        <b>{(a.transactions || []).length} transactions</b> on file, {fmtDayLabel(r.first)}, {r.first?.slice(0, 4)} to {fmtDayLabel(r.last)}, {r.last?.slice(0, 4)}.
+        Replayed, they say the account holds {held.length ? held.map(([s, q]) => `${s} ${q}`).join(", ") : "no shares"} and {usd(r.end.cash)} cash{Object.keys(r.end.options).length ? `, plus ${Object.keys(r.end.options).length} open option position${Object.keys(r.end.options).length === 1 ? "" : "s"} at cost` : ""}.
+      </p>
+      {r.problems.map((p, i) => <p key={i} className="note flag" style={{ margin: "4px 0 0" }}>{p}</p>)}
+      <div className="row" style={{ gap: 8, marginTop: 8, alignItems: "center" }}>
+        <button className="solid" disabled={!!busy || !r.tickers.length} onClick={build}>{need.length ? "Build weekly history" : "Rebuild weekly history"}</button>
+        <span className="note">{r.tickers.length - need.length} of {r.tickers.length} tickers have weekly prices{need.length ? ` · about ${Math.ceil((need.length * 13) / 60)} min to fetch the rest` : ""}</span>
+      </div>
+      <p className="note" style={{ color: "var(--faint)", marginTop: 6 }}>
+        Shares and cash are exact on every date; each week is valued at that week's closing prices. Options are left at cost while open. Download each new stretch of transactions and import it here to keep both the holdings and the history current.
+      </p>
+    </div>
+  );
+}
+
+function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, prices, weekly, refreshServer, mode = "view", goData }) {
   const today = toDayKey(new Date());
   const [range, setRange] = useState("1y");
   const [msg, setMsg] = useState(null);
@@ -3165,7 +3221,7 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
   const ytdDays = Math.round((Date.parse(`${today}T12:00:00Z`) - Date.parse(`${today.slice(0, 4)}-01-01T12:00:00Z`)) / 864e5);
   const changes = [["30 days", changeOver(rows, 30)], ["90 days", changeOver(rows, 90)], ["this year", ytdDays > 0 ? changeOver(rows, ytdDays) : null]];
 
-  const updAcct = (id, fn) => setAccounts(accounts.map((a) => (a.id === id ? fn(structuredClone(a)) : a)));
+  const updAcct = (id, fn) => setAccounts((cur) => cur.map((a) => (a.id === id ? fn(structuredClone(a)) : a)));
   const addBalances = (entries, label) => {
     const r = mergeBalances(balances || [], entries);
     setBalances(r.balances);
@@ -3179,6 +3235,26 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
     try {
       // a 401(k) participant statement works on any account: its ledger rebuilds the history
       const ps = participantStatement(text);
+      // an E*TRADE transaction history: kept on the account, replayed for holdings and (with weekly prices) its past values
+      const ea = etradeActivity(text);
+      if (ea) {
+        if (!ea.txns.length) throw new Error("This transaction file has no transactions in it.");
+        const merged = mergeTxns(a.transactions || [], ea.txns);
+        const r = replay(merged.txns);
+        const list = Object.entries(r.end.shares).map(([sym, q]) => `${sym} ${q}`).join(", ");
+        const setHoldings = !r.problems.length && Object.keys(r.end.shares).length > 0 &&
+          confirm(`These transactions say ${a.name} holds:\n\n${list}\nCash ${usd(r.end.cash)}\n\nCheck that against E*TRADE's portfolio page. Use these as ${a.name}'s holdings (priced each evening)?`);
+        updAcct(a.id, (x) => {
+          x.transactions = merged.txns;
+          if (setHoldings) { x.kind = "holdings"; x.holdings = Object.entries(r.end.shares).map(([ticker, shares]) => ({ ticker, shares })); x.cash = r.end.cash; }
+          return x;
+        });
+        setMsg({ ok: ea.ties !== false && !r.problems.length,
+          text: `${a.name}: ${merged.added} new transaction${merged.added === 1 ? "" : "s"} (${merged.txns.length} on file, ${fmtDayLabel(r.first)}, ${r.first.slice(0, 4)} to ${fmtDayLabel(r.last)}, ${r.last.slice(0, 4)})` +
+            `${ea.ties === true ? "; they add up to the file's own total" : ea.ties === false ? `; they do NOT add up to the file's total (${usd(ea.sum)} against ${usd(ea.total)})` : ""}.` +
+            `${r.problems.length ? ` ${r.problems[0]}.` : " Press Build weekly history to value the past."}` });
+        return;
+      }
       if (ps) {
         if (ps.error) throw new Error(ps.error);
         const exact = ps.points.filter((p) => p.exact).length;
@@ -3187,21 +3263,30 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
         if (ps.ending) updAcct(a.id, (x) => { x.vested = ps.ending; return x; });
         return;
       }
-      if (a.kind === "balance") {
-        const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
-        const r = chaseBalances(parsed.data, parsed.meta.fields || []);
-        if (r.error) throw new Error(r.error);
-        addBalances(r.balances.map((b) => ({ ...b, accountId: a.id, source: "chase-csv" })), `${a.name}: ${r.rows} transactions read (${r.order})`);
-      } else {
-        const r = positionsFrom(text);
-        if (r.error) throw new Error(r.error);
-        const priceable = r.holdings.filter((h) => h.ticker);
-        if (!confirm(`Replace ${a.name}'s holdings with ${r.holdings.length} position${r.holdings.length === 1 ? "" : "s"}${priceable.length ? ` (${priceable.map((h) => h.ticker).join(", ")})` : ""} and cash of ${usd(r.cash)}?${r.unpriceable ? `\n\n${r.unpriceable} fund${r.unpriceable === 1 ? " has" : "s have"} no ticker, as is common in workplace plans. ${r.unpriceable === 1 ? "It" : "They"} can't be priced for free, so ${r.unpriceable === 1 ? "it stays" : "they stay"} at the value in this file until your next import.` : ""}`)) return;
-        updAcct(a.id, (x) => { x.holdings = r.holdings.map(({ ticker, shares, name, fixedValue }) => (ticker ? { ticker, shares, name } : { ticker: "", shares, name, fixedValue })); x.cash = r.cash; return x; });
-        const fileValue = r.holdings.reduce((s, h) => s + (h.lastValue || 0), 0) + r.cash;
-        if (r.holdings.every((h) => h.lastValue)) addBalances([{ date: tradingDay(today), accountId: a.id, value: Math.round(fileValue * 100) / 100, source: "positions-file" }], `${a.name}: holdings replaced, valued at ${usd(fileValue)} from the file`);
-        else setMsg({ ok: true, text: `${a.name}: holdings replaced. Press Price now (or wait for this evening) to value them.` });
+      // a Chase activity file: has a Balance column
+      const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
+      const chase = chaseBalances(parsed.data, parsed.meta.fields || []);
+      if (!chase.error) {
+        addBalances(chase.balances.map((b) => ({ ...b, accountId: a.id, source: "chase-csv" })), `${a.name}: ${chase.rows} transactions read (${chase.order})`);
+        return;
       }
+      // otherwise a positions file
+      const r = positionsFrom(text);
+      if (r.error) throw new Error(a.kind === "balance" ? `${chase.error} Nor is it a positions file: ${r.error}` : r.error);
+      const day = tradingDay(today);
+      const fileValue = r.accountValue ?? (r.holdings.every((h) => h.lastValue) ? r.holdings.reduce((s2, h) => s2 + (h.lastValue || 0), 0) + r.cash : null);
+      const valueNote = fileValue != null ? `valued at ${usd(fileValue)}${r.accountValue != null ? " (the account value in the file, cash and options included)" : " from the file"}` : "";
+      if (a.kind === "balance") {
+        if (fileValue == null) throw new Error("This positions file has no account value or market values to record.");
+        if (!confirm(`Record ${usd(fileValue)} from this positions file as ${a.name}'s value on ${fmtDayLabel(day)}?`)) return;
+        addBalances([{ date: day, accountId: a.id, value: Math.round(fileValue * 100) / 100, source: r.accountValue != null ? "broker-value" : "positions-file" }], `${a.name}: ${valueNote}`);
+        return;
+      }
+      const priceable = r.holdings.filter((h) => h.ticker);
+      if (!confirm(`Replace ${a.name}'s holdings with ${r.holdings.length} position${r.holdings.length === 1 ? "" : "s"}${priceable.length ? ` (${priceable.map((h) => h.ticker).join(", ")})` : ""} and cash of ${usd(r.cash)}?${r.unpriceable ? `\n\n${r.unpriceable} fund${r.unpriceable === 1 ? " has" : "s have"} no ticker, as is common in workplace plans. ${r.unpriceable === 1 ? "It" : "They"} can't be priced for free, so ${r.unpriceable === 1 ? "it stays" : "they stay"} at the value in this file until your next import.` : ""}`)) return;
+      updAcct(a.id, (x) => { x.holdings = r.holdings.map(({ ticker, shares, name, fixedValue }) => (ticker ? { ticker, shares, name } : { ticker: "", shares, name, fixedValue })); x.cash = r.cash; return x; });
+      if (fileValue != null) addBalances([{ date: day, accountId: a.id, value: Math.round(fileValue * 100) / 100, source: r.accountValue != null ? "broker-value" : "positions-file" }], `${a.name}: holdings replaced, ${valueNote}`);
+      else setMsg({ ok: true, text: `${a.name}: holdings replaced. Press Price now (or wait for this evening) to value them.` });
     } catch (e) { setMsg({ ok: false, text: `${a.name}: ${e.message}` }); }
   };
 
@@ -3229,6 +3314,17 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
   const accountColor = (i) => ACCT_COLORS[i % ACCT_COLORS.length];
   return (
     <>
+      {mode === "setup" && (
+        <div className="panel">
+          <h2>Net worth accounts <span className="hint">imports, balances and holdings; the chart is on the Net worth tab</span></h2>
+          <div className="body">
+            <p className="note">Each account takes its own files: a Chase activity download, a 401(k) participant statement, an E*TRADE positions or transaction download. Type a balance for anything else.</p>
+            {msg && <p className={`note ${msg.ok ? "ok" : "flag"}`} style={{ marginTop: 10 }}>{msg.text}</p>}
+            {busy && <p className="note" style={{ marginTop: 6 }}>{busy}</p>}
+          </div>
+        </div>
+      )}
+      {mode === "view" && (
       <div className="panel">
         <h2>Net worth <span className="hint">{lastRow ? `as of ${fmtDayLabel(lastRow.date)}` : "add a balance to start"}</span></h2>
         <div className="body">
@@ -3236,7 +3332,9 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
             <Stat v={lastRow ? usd(lastRow.total) : null} l={lastRow && lastRow.accounts < accounts.length ? `${lastRow.accounts} of ${accounts.length} accounts so far` : "total"} color={HEX.run} />
             {changes.map(([label, c]) => (
               <Stat key={label} v={c ? `${c.delta >= 0 ? "+" : "−"}$${Math.abs(Math.round(c.delta)).toLocaleString()}` : null}
-                    l={label} sub={c?.pct != null ? `${(c.pct * 100).toFixed(1)}%` : ""} color={c && c.delta < 0 ? HEX.alert : HEX.run} />
+                    l={label}
+                    sub={c ? `${c.pct != null ? `${(c.pct * 100).toFixed(1)}%` : ""}${c.excluded?.length ? ` · excl. ${c.excluded.map((id) => accounts.find((x) => x.id === id)?.name || id).join(", ")}` : ""}` : ""}
+                    color={c && c.delta < 0 ? HEX.alert : HEX.run} />
             ))}
           </div>
           {rows.length > 1 && (
@@ -3251,22 +3349,58 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
                     <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--soft)" }} tickFormatter={(d) => d.slice(5)} minTickGap={24} />
                     <YAxis tick={{ fontSize: 11, fill: "var(--soft)" }} tickFormatter={(v) => `$${Math.round(v / 1000)}k`} width={48} domain={["auto", "auto"]} />
                     <Tooltip formatter={(v) => usd(v)} />
-                    <Line type="stepAfter" dataKey="total" name="Total" stroke="var(--ink)" strokeWidth={2.5} dot={false} />
+                    <Line type="stepAfter" dataKey="totalComplete" name="Total" stroke="var(--ink)" strokeWidth={2.5} dot={false} />
+                    <Line type="stepAfter" dataKey="totalPartial" name="Total so far (not every account has started)" stroke="var(--ink)" strokeWidth={1.5} strokeDasharray="5 4" dot={false} />
                     {accounts.map((a, i) => <Line key={a.id} type="stepAfter" dataKey={a.id} name={a.name} stroke={accountColor(i)} strokeWidth={1.5} dot={false} connectNulls />)}
                   </LineChart>
                 </ResponsiveContainer>
               </div>
-              <p className="note" style={{ color: "var(--faint)" }}>Each account holds its last known value until it changes, which is why the lines step.</p>
+              <p className="note" style={{ color: "var(--faint)" }}>Each account holds its last known value until it changes, which is why the lines step. The total is dashed until every account has history, so an account added later doesn't look like a jump in net worth; changes above count only accounts with a value at both ends.</p>
             </>
           )}
-          {msg && <p className={`note ${msg.ok ? "ok" : "flag"}`} style={{ marginTop: 10 }}>{msg.text}</p>}
-          {busy && <p className="note" style={{ marginTop: 6 }}>{busy}</p>}
         </div>
       </div>
+      )}
 
       {accounts.map((a, i) => {
         const last = latest(all, a.id);
         const t = typed[a.id] || { date: today, value: "" };
+        const vestedNote = a.vested?.vested != null && a.vested?.total != null && a.vested.total - a.vested.vested > 1 && (
+          <p className="note" style={{ marginBottom: 8 }}>
+            Vested {usd(a.vested.vested)} of {usd(a.vested.total)} on {fmtDayLabel(a.vested.date)}. The chart uses the full balance; the {usd(a.vested.total - a.vested.vested)} difference is employer match you would not keep if you left now.
+          </p>
+        );
+        if (mode === "view") return (
+          <div key={a.id} className="panel">
+            <h2>
+              <span style={{ color: accountColor(i) }}>●</span>&nbsp;{a.name}
+              <span className="hint">{last ? `${usd(last.value)} · ${fmtDayLabel(last.date)} · ${SOURCE[last.source] || last.source}${last.estimated ? " (estimated)" : ""}` : "no value yet"}</span>
+            </h2>
+            <div className="body">
+              {vestedNote}
+              {a.kind === "holdings" && (a.holdings || []).length > 0 && (
+                <table className="sets">
+                  <thead><tr><th>Holding</th><th className="num">Shares</th><th className="num">Last price</th><th className="num">Value</th></tr></thead>
+                  <tbody>
+                    {a.holdings.map((h, k) => {
+                      const p = prices?.[h.ticker];
+                      if (!h.ticker && h.fixedValue != null) return <tr key={k}><td className="note" colSpan={3}>{h.name} <span style={{ color: "var(--faint)" }}>· no public price</span></td><td className="num note">{usd(h.fixedValue)}</td></tr>;
+                      return (
+                        <tr key={k}>
+                          <td>{h.ticker}</td><td className="num note">{h.shares}</td>
+                          <td className="num note">{p?.price ? `$${p.price} · ${p.day?.slice(5) || ""}` : "—"}</td>
+                          <td className="num note">{p?.price ? usd(p.price * (Number(h.shares) || 0)) : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                    <tr><td className="note">Cash</td><td /><td /><td className="num note">{usd(a.cash || 0)}</td></tr>
+                  </tbody>
+                </table>
+              )}
+              {!last && <p className="note">No value yet: import a file or type a balance in Data → Import and backfill.</p>}
+            </div>
+          </div>
+        );
         return (
           <div key={a.id} className="panel">
             <h2>
@@ -3275,11 +3409,12 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
               <span className="hint">{last ? `${usd(last.value)} · ${fmtDayLabel(last.date)} · ${SOURCE[last.source] || last.source}${last.estimated ? " (estimated)" : ""}` : "no value yet"}</span>
             </h2>
             <div className="body">
-              {a.vested?.vested != null && a.vested?.total != null && a.vested.total - a.vested.vested > 1 && (
-                <p className="note" style={{ marginBottom: 8 }}>
-                  Vested {usd(a.vested.vested)} of {usd(a.vested.total)} on {fmtDayLabel(a.vested.date)}. The chart uses the full balance; the {usd(a.vested.total - a.vested.vested)} difference is employer match you would not keep if you left now.
-                </p>
-              )}
+              <div className="seg" style={{ marginBottom: 10 }}>
+                <button aria-pressed={a.kind === "holdings"} onClick={() => updAcct(a.id, (x) => { x.kind = "holdings"; x.holdings = x.holdings || []; x.cash = x.cash || 0; return x; })}>Price holdings daily</button>
+                <button aria-pressed={a.kind === "balance"} onClick={() => updAcct(a.id, (x) => { x.kind = "balance"; return x; })}>Balance only</button>
+              </div>
+              {vestedNote}
+              {(a.transactions || []).length > 0 && <TxnHistoryBlock a={a} weekly={weekly} busy={busy} setBusy={setBusy} setMsg={setMsg} addBalances={addBalances} refreshServer={refreshServer} />}
               {a.kind === "holdings" && (
                 <>
                   <table className="sets">
@@ -3330,11 +3465,16 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
                 <button className="ghost" disabled={!(Number(String(t.value).replace(/[$,]/g, "")) || String(t.value).trim() === "0")}
                         onClick={() => { addBalances([{ date: t.date, accountId: a.id, value: Number(String(t.value).replace(/[$,]/g, "")), source: "manual" }], `${a.name}: balance saved`); setTyped({ ...typed, [a.id]: { date: today, value: "" } }); }}>Save balance</button>
                 <label className="ghost" style={{ cursor: "pointer", padding: "6px 12px", border: "1px solid var(--rule)", borderRadius: 6, fontSize: 13 }}>
-                  Import {a.kind === "balance" ? "Chase file" : "positions file"}
+                  Import {a.id === "chase" ? "Chase file" : "a file"}
                   <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={(e) => { importFile(a, e.target.files?.[0]); e.target.value = ""; }} />
                 </label>
               </div>
-              {a.kind === "balance" && (
+              {a.kind === "balance" && a.id !== "chase" && (
+                <p className="note" style={{ color: "var(--faint)", marginTop: 6 }}>
+                  Balance only: the value comes from what you import or type, and nothing is priced in between. Best for an account you trade often: import the positions download whenever you want a fresh value (it records the account value the broker calculates, cash and options included), and type month-end values from statements for history.
+                </p>
+              )}
+              {a.kind === "balance" && a.id === "chase" && (
                 <p className="note" style={{ color: "var(--faint)", marginTop: 6 }}>
                   On chase.com: the account, then Download account activity, as a spreadsheet (CSV), for any date range. Checking and savings files carry the balance after every transaction, so one file fills in every day it covers. A 401(k) participant statement download works here too.
                 </p>
@@ -3347,6 +3487,13 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
         );
       })}
 
+      {mode === "view" && (
+        <DataPointer goData={goData} section="import" label="Imports and accounts">
+          Imports, typed balances, holdings and account setup are in Data → Import and backfill.
+        </DataPointer>
+      )}
+
+      {mode === "setup" && (
       <div className="panel">
         <h2>Add an account</h2>
         <div className="body">
@@ -3360,6 +3507,7 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
           </p>
         </div>
       </div>
+      )}
     </>
   );
 }
@@ -3369,14 +3517,14 @@ function CalendarWrap({ doses, sleep, sessions, days, settings, setSettings, pla
   return <Calendar daily={daily} settings={settings} setSettings={setSettings} planned={planned} setPlanned={setPlanned} onLogLift={onLogLift} />;
 }
 
-function SpendDashWrap({ doses, sleep, sessions, days, spend, setSpend, settings, setSettings, range }) {
+function SpendDashWrap({ doses, sleep, sessions, days, spend, setSpend, settings, setSettings, range, goData }) {
   const daily = useDaily({ doses, sleep, sessions, days, settings });
-  return <SpendDash spend={spend} setSpend={setSpend} daily={daily} settings={settings} setSettings={setSettings} range={range} doses={doses} />;
+  return <SpendDash spend={spend} setSpend={setSpend} daily={daily} settings={settings} setSettings={setSettings} range={range} doses={doses} goData={goData} />;
 }
 
 /* Spend, joined to the rest of the log. "Going out" is the only bucket that correlates
    with anything here, so it leads. */
-function SpendDash({ spend, setSpend, daily, settings, setSettings, range, doses }) {
+function SpendDash({ spend, setSpend, daily, settings, setSettings, range, doses, goData }) {
   const today = toDayKey(new Date());
   const u = settings.currency || "$";
   const max = settings.peerSocialMax ?? DEFAULT_SPEND_SETTINGS.peerSocialMax;
@@ -3424,7 +3572,9 @@ function SpendDash({ spend, setSpend, daily, settings, setSettings, range, doses
 
   return (
     <>
-      <SpendImport spend={spend} setSpend={setSpend} settings={settings} />
+      <DataPointer goData={goData} section="import" label="Import spending">
+        {last ? <>Spending runs to <b>{fmtDayLabel(last)}</b>{stale > 7 ? `, ${stale} days ago` : ""}. Import a newer Rocket Money export in Data → Import and backfill.</> : "No spending yet. Import a Rocket Money export in Data → Import and backfill."}
+      </DataPointer>
 
       {!spend?.length ? null : (
         <>
@@ -4798,7 +4948,10 @@ function IntakeDash({ doses, sleep, sessions, days, settings, range }) {
 /* Data                                                               */
 /* ================================================================== */
 
-function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts, setBalances, setDoses, setDays, setSpend, settings, setSettings, resetAll, storageOk }) {
+function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts, setBalances, setDoses, setDays, setSpend, settings, setSettings, resetAll, storageOk,
+               section, setSection, priced, prices, weekly, refreshServer }) {
+  const [ownSection, setOwnSection] = useState("connections");
+  const sec = section || ownSection, setSec = setSection || setOwnSection;
   const [source, setSource] = useState("garmin");
   const [text, setText] = useState("");
   const [msg, setMsg] = useState(null);
@@ -4927,6 +5080,21 @@ function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts
         </div>
       )}
 
+      <div className="seg" style={{ marginBottom: 12 }}>
+        {[["connections", "Connections"], ["import", "Import and backfill"], ["settings", "Settings"], ["backup", "Backup"]].map(([k, l]) => (
+          <button key={k} aria-pressed={sec === k} onClick={() => setSec(k)}>{l}</button>
+        ))}
+      </div>
+
+      {sec === "connections" && (
+        <>
+          <GarminPanel />
+          <StravaPanel />
+        </>
+      )}
+
+      {sec === "import" && (
+      <>
       <div className="panel">
         <h2>Bring in data</h2>
         <div className="body">
@@ -4959,10 +5127,17 @@ function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts
         </div>
       </div>
 
-      <StravaPanel />
-
       <NotesImport doses={state.doses} setDoses={setDoses} days={state.days} setDays={setDays} settings={settings} />
 
+      <SpendImport spend={state.spend} setSpend={setSpend} settings={settings} />
+
+      <NetWorthTab mode="setup" accounts={state.accounts} setAccounts={setAccounts} balances={state.balances} setBalances={setBalances}
+                   priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} />
+      </>
+      )}
+
+      {sec === "settings" && (
+      <>
       <div className="panel">
         <h2>Targets and units</h2>
         <div className="body">
@@ -5014,7 +5189,10 @@ function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts
 
       <TagEditor settings={settings} setSettings={setSettings} />
       <PresetEditor settings={settings} setSettings={setSettings} />
+      </>
+      )}
 
+      {sec === "backup" && (
       <div className="panel">
         <h2>Backup and export</h2>
         <div className="body" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
@@ -5027,6 +5205,7 @@ function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts
           </button>
         </div>
       </div>
+      )}
     </>
   );
 }
@@ -5374,10 +5553,13 @@ export default function HealthLog({ email, onSignOut }) {
   const [liftDays, setLiftDays] = useState([]);      // the days you have built (seeded on first load)
   const [liftDraft, setLiftDraft] = useState(null);  // a workout in progress, saved as you go
   const [liftStart, setLiftStart] = useState(null);  // "Log this lift" from the calendar
+  const [dataSection, setDataSection] = useState("connections");
+  const goData = (section) => { setDataSection(section); setTab("data"); window.scrollTo?.(0, 0); };
   const [accounts, setAccounts] = useState([]);      // net worth: your accounts and holdings
   const [balances, setBalances] = useState([]);      // balances you typed or imported
   const [priced, setPriced] = useState([]);          // written by the server each evening; never saved from here
   const [prices, setPrices] = useState({});
+  const [weekly, setWeekly] = useState({});           // weekly closes for rebuilding past values; written by the server
   const [days, setDays] = useState([]);
   const [spend, setSpend] = useState([]);
   const [planned, setPlanned] = useState([]);   // the training plan, once generated: editable records
@@ -5386,12 +5568,13 @@ export default function HealthLog({ email, onSignOut }) {
 
   useEffect(() => {
     (async () => {
-      const [d, s, se, l, st, dy, sp, pl, wl, ld, lr, ac, bl, pb, px] = await Promise.all([
+      const [d, s, se, l, st, dy, sp, pl, wl, ld, lr, ac, bl, pb, px, wk] = await Promise.all([
         store.get(KEYS.doses), store.get(KEYS.sleep), store.get(KEYS.sessions),
         store.get(KEYS.lifts), store.get(KEYS.settings), store.get(KEYS.days), store.get(KEYS.spend),
         store.get(KEYS.plan), store.get(KEYS.wellness), store.get(KEYS.liftDays), store.get(KEYS.liftDraft),
-        store.get(KEYS.accounts), store.get(KEYS.balances), store.get(KEYS.pricedBalances), store.get(KEYS.prices),
+        store.get(KEYS.accounts), store.get(KEYS.balances), store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.weekly),
       ]);
+      if (wk) setWeekly(wk);
       setAccounts(Array.isArray(ac) && ac.length ? ac : DEFAULT_ACCOUNTS);
       if (bl) setBalances(bl);
       if (pb) setPriced(pb);
@@ -5434,9 +5617,11 @@ export default function HealthLog({ email, onSignOut }) {
   useEffect(() => { save(KEYS.balances, balances); }, [balances, save]);
   // re-read what the server wrote (prices, priced balances) after "Price now" and when the tab comes back
   const refreshServer = async () => {
-    const [pb, px] = await Promise.all([store.get(KEYS.pricedBalances), store.get(KEYS.prices)]);
+    const [pb, px, wk] = await Promise.all([store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.weekly)]);
     if (pb) setPriced(pb);
     if (px) setPrices(px);
+    if (wk) setWeekly(wk);
+    return { priced: pb, prices: px, weekly: wk };
   };
   useEffect(() => { save(KEYS.days, days); }, [days, save]);
   useEffect(() => { save(KEYS.spend, spend); }, [spend, save]);
@@ -5544,14 +5729,14 @@ export default function HealthLog({ email, onSignOut }) {
         {tab === "overview" && <Boundary where="Overview"><Overview doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} goLog={goLog} /></Boundary>}
         {tab === "sleep" && <Boundary where="Sleep"><SleepDash doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} /></Boundary>}
         {tab === "networth" && <Boundary where="Net worth"><NetWorthTab accounts={accounts} setAccounts={setAccounts} balances={balances} setBalances={setBalances}
-          priced={priced} prices={prices} refreshServer={refreshServer} /></Boundary>}
+          priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} goData={goData} /></Boundary>}
         {tab === "lifting" && <Boundary where="Lifting"><LiftingTab lifts={lifts} setLifts={setLifts} liftDays={liftDays} setLiftDays={setLiftDays}
           draft={liftDraft} setDraft={setLiftDraft} settings={settings} planned={planned} startRequest={liftStart} clearStartRequest={() => setLiftStart(null)} /></Boundary>}
         {tab === "training" && <Boundary where="Training"><TrainingDash sessions={sessions} days={days} doses={doses} sleep={sleep} settings={settings} setSettings={setSettings} range={range} /></Boundary>}
         {tab === "intake" && <Boundary where="Intake"><IntakeDash doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} /></Boundary>}
         {tab === "wellness" && (
           <Boundary where="Wellness">
-            <WellnessDash wellness={wellness} sleep={sleep} sessions={sessions} doses={doses} days={days} settings={settings} range={range} />
+            <WellnessDash wellness={wellness} sleep={sleep} sessions={sessions} doses={doses} days={days} settings={settings} range={range} goData={goData} />
           </Boundary>
         )}
         {tab === "races" && (
@@ -5567,7 +5752,7 @@ export default function HealthLog({ email, onSignOut }) {
         )}
         {tab === "spend" && (
           <Boundary where="Spend">
-            <SpendDashWrap doses={doses} sleep={sleep} sessions={sessions} days={days} spend={spend} setSpend={setSpend}
+            <SpendDashWrap goData={goData} doses={doses} sleep={sleep} sessions={sessions} days={days} spend={spend} setSpend={setSpend}
                            settings={settings} setSettings={setSettings} range={range} />
           </Boundary>
         )}
@@ -5575,7 +5760,8 @@ export default function HealthLog({ email, onSignOut }) {
           <Boundary where="The data tab">
           <Data state={{ doses, sleep, sessions: manualSessions, lifts, liftDays, accounts, balances, days, spend, plan: planned, settings }} setLiftDays={setLiftDays} setAccounts={setAccounts} setBalances={setBalances} setSleep={setSleep} setSessions={setManualSessions}
                 setLifts={setLifts} setDoses={setDoses} setDays={setDays} setSpend={setSpend} settings={settings} setSettings={setSettings}
-                resetAll={resetAll} storageOk={storageOk} />
+                resetAll={resetAll} storageOk={storageOk} section={dataSection} setSection={setDataSection}
+                priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} />
           </Boundary>
         )}
       </div>

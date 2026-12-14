@@ -9,6 +9,7 @@ import { RACE_WINDOWS, nextOpening, openingSoon, openingInstant, icsFor } from "
 import { runBackfill, cooldownFor, estimate, DEFAULT_GAP_MS } from "./garminBackfill";
 import { mergeRemoteByDate, changedFields } from "./mergeRemote";
 import { inferRunType } from "./runType";
+import { DEFAULT_DAYS, LIFT_TYPES as LIFT_TYPES_DAY, historyFor, bests, workoutsFrom, exerciseNames, startWorkout, exerciseDraft, finishWorkout, reopenWorkout, newId } from "./lifting";
 import { currentFitness, fitnessZones, paceFor, parseClock } from "./fitness";
 import { buildSeason, LIFT } from "./season";
 import { runLabel, dayRuns, paceIn, distIn, yearSummary, yearsAvailable, phaseShort, chatRows, shortTitle } from "./history";
@@ -30,6 +31,7 @@ import {
 const KEYS = {
   doses: "hl2:doses", sleep: "hl2:sleep", sessions: "hl2:sessions",
   lifts: "hl2:lifts", days: "hl2:days", spend: "hl2:spend", plan: "hl2:plan", wellness: "hl2:wellness", settings: "hl2:settings",
+  liftDays: "hl2:liftDays", liftDraft: "hl2:liftDraft",
 };
 
 /* ================================================================== */
@@ -364,7 +366,7 @@ function sessionsFromLifts(lifts, manualSessions) {
   for (const l of lifts) {
     if (manualLiftDays.has(l.date)) continue;
     const k = `${l.date}|${l.workout}`;
-    if (!groups.has(k)) groups.set(k, { id: `strong-${k}`, date: l.date, ts: l.ts, kind: "lift", type: inferLiftType(l.workout), name: l.workout, sets: 0, tonnage: 0, note: "", source: "strong" });
+    if (!groups.has(k)) groups.set(k, { id: `strong-${k}`, date: l.date, ts: l.ts, kind: "lift", type: inferLiftType(l.workout), name: l.workout, sets: 0, tonnage: 0, note: "", source: l.source === "log" ? "log" : "strong" });
     const g = groups.get(k); g.sets += 1; g.tonnage += l.weight * l.reps;
   }
   return [...groups.values()];
@@ -527,6 +529,16 @@ const CSS = `
 .hl td.wklabel .ph{display:block;color:var(--soft);font-size:10px;white-space:nowrap;}
 .hl .yearsum{font-size:12.5px;color:var(--soft);margin:0 0 8px;}
 .hl .runline{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--rule-soft);}
+.hl .liftcard{border:1px solid var(--rule-soft);border-radius:8px;padding:10px 12px;margin-bottom:10px;}
+.hl table.sets{border-collapse:collapse;margin-top:4px;}
+.hl table.sets td,.hl table.sets th{padding:3px 4px;border:none;font-size:12.5px;}
+.hl table.sets input{width:70px;font-size:16px;padding:6px 8px;}
+.hl table.sets select{font-size:14px;padding:4px;}
+.hl table.sets tr.setok input{opacity:.7;}
+.hl table.sets td .note{white-space:nowrap;}
+.hl .tick{min-width:40px;height:36px;border-radius:6px;border:1px solid var(--rule);background:transparent;color:var(--faint);font-size:16px;cursor:pointer;}
+.hl .resttimer{position:sticky;top:0;z-index:5;background:var(--card);border:2px solid var(--rule);border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:14px;}
+.hl .titleedit{background:transparent;border:none;border-bottom:1px dashed var(--rule);color:inherit;font:inherit;padding:0;width:min(60%,280px);}
 /* the first row of a new month gets a rule, so long ranges stay readable */
 .hl tr.newmonth td{border-top:2px solid var(--rule);}
 .hl td.wklabel{font-size:10.5px;color:var(--faint);line-height:1.3;padding:4px 4px 4px 0;vertical-align:top;}
@@ -2812,9 +2824,317 @@ function RacesWrap({ doses, sleep, sessions, days, settings, setSettings }) {
   );
 }
 
-function CalendarWrap({ doses, sleep, sessions, days, settings, setSettings, planned, setPlanned }) {
+/* ================================================================== */
+/* Lifting: build your days, log a workout, see what you have lifted   */
+/* ================================================================== */
+
+/* "130×3 ×5, 135×2": consecutive identical sets folded together */
+function setsText(sets, wu) {
+  const out = [];
+  for (const s of sets) {
+    const label = `${s.weight ? `${s.weight}` : "bw"}×${s.reps}`;
+    const last = out[out.length - 1];
+    if (last && last.label === label) last.n++; else out.push({ label, n: 1 });
+  }
+  return out.map((x) => (x.n > 1 ? `${x.label} ×${x.n}` : x.label)).join(", ");
+}
+const mmss = (sec) => { sec = Math.max(0, sec); return `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`; };
+
+function LiftingTab({ lifts, setLifts, liftDays, setLiftDays, draft, setDraft, settings, planned, startRequest, clearStartRequest }) {
+  const today = toDayKey(new Date());
+  const wu = settings.weightUnit || "lb";
+  const days = liftDays && liftDays.length ? liftDays : DEFAULT_DAYS;
+  const [view, setView] = useState(draft ? "log" : "log");
+  const names = useMemo(() => exerciseNames(lifts, days), [lifts, days]);
+  const [now, setNow] = useState(Date.now());
+  const [newEx, setNewEx] = useState("");
+  const [histEx, setHistEx] = useState(null);
+  const [openDay, setOpenDay] = useState(null);
+
+  // a clock for the rest timer and the workout's running time; only ticks during a workout
+  useEffect(() => { if (!draft) return; const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [!!draft]);
+
+  // the Calendar's "Log this lift" lands here
+  useEffect(() => {
+    if (!startRequest) return;
+    if (!draft) {
+      const want = String(startRequest.name || "").toLowerCase();
+      const d = days.find((x) => x.name.toLowerCase() === want) || days.find((x) => want && want.startsWith(x.name.toLowerCase().split(" ")[0]));
+      setDraft(startWorkout(d || { name: startRequest.name || "Workout", exercises: [] }, lifts, startRequest.date || today));
+    }
+    setView("log");
+    clearStartRequest();
+  }, [startRequest]);
+
+  /* ---- the workout in progress ---- */
+  const lastOf = (name) => {
+    const h = historyFor(lifts.filter((l) => !draft || ((l.workoutId || `${l.date}|${l.workout}`) !== draft.reopened && l.workoutId !== draft.id)), name);
+    return h[h.length - 1] || null;
+  };
+  const upd = (fn) => setDraft((d) => (d ? fn(structuredClone(d)) : d));
+  const setField = (ei, si, k, v) => upd((d) => { d.exercises[ei].sets[si][k] = v; return d; });
+  const tick = (ei, si) => { setNow(Date.now()); upd((d) => {
+    const e = d.exercises[ei], s = e.sets[si];
+    s.done = !s.done;
+    // ticking a set with no reps typed means "done as planned": it records the target
+    if (s.done && !String(s.reps).trim() && e.target) s.reps = String(e.target);
+    if (s.done) { d.restFrom = Date.now(); d.restTarget = e.rest || 90; d.restFor = e.name; }
+    return d;
+  }); };
+  const addSet = (ei) => upd((d) => { const sets = d.exercises[ei].sets; const p = sets[sets.length - 1]; sets.push({ weight: p?.weight ?? "", reps: p?.reps ?? "", done: false }); return d; });
+  const delSet = (ei, si) => upd((d) => { d.exercises[ei].sets.splice(si, 1); return d; });
+  const delEx = (ei) => upd((d) => { d.exercises.splice(ei, 1); return d; });
+  const moveEx = (ei, dir) => upd((d) => { const j = ei + dir; if (j < 0 || j >= d.exercises.length) return d; [d.exercises[ei], d.exercises[j]] = [d.exercises[j], d.exercises[ei]]; return d; });
+  const useSuggestion = (ei) => upd((d) => { const e = d.exercises[ei]; for (const s of e.sets) if (!s.done) s.weight = String(e.suggestion.weight); return d; });
+  const addEx = () => {
+    const name = newEx.trim(); if (!name) return;
+    const known = days.flatMap((x) => x.exercises).find((x) => x.name.toLowerCase() === name.toLowerCase());
+    upd((d) => { d.exercises.push(exerciseDraft(known || { name, sets: 3, reps: "8-10" }, lifts)); return d; });
+    setNewEx("");
+  };
+  const toSave = draft ? finishWorkout(draft) : [];
+  const finish = () => {
+    if (!toSave.length && !confirm("No sets have reps entered, so nothing will be saved. End the workout anyway?")) return;
+    const keep = lifts.filter((l) => l.workoutId !== draft.id && (!draft.reopened || (l.workoutId || `${l.date}|${l.workout}`) !== draft.reopened));
+    setLifts([...keep, ...toSave]);
+    setDraft(null);
+  };
+  const start = (day) => { setDraft(startWorkout(day, lifts, today)); setView("log"); };
+  const planToday = (planned || []).find((d) => d.date === today);
+  const planLift = planToday ? (planToday.kind === "lift" ? planToday.lift || planToday.title : planToday.lift) : null;
+  const planDay = planLift ? days.find((x) => x.name.toLowerCase() === String(planLift).toLowerCase()) || days.find((x) => String(planLift).toLowerCase().startsWith(x.name.toLowerCase().split(" ")[0])) : null;
+
+  /* ---- days ---- */
+  const saveDays = (next) => setLiftDays(next);
+  const updDay = (id, fn) => saveDays(days.map((d) => (d.id === id ? fn(structuredClone(d)) : d)));
+
+  const Logger = draft && (
+    <div className="panel">
+      <h2>
+        <input className="titleedit" value={draft.name} onChange={(e) => upd((d) => { d.name = e.target.value; return d; })} />
+        <span className="hint">{fmtDayLabel(draft.date)} · {mmss((now - draft.startedAt) / 1000)}</span>
+      </h2>
+      <div className="body">
+        {draft.restFrom && (
+          <div className="resttimer" style={{ borderColor: (now - draft.restFrom) / 1000 >= draft.restTarget ? HEX.run : "var(--rule)" }}>
+            Rest <b>{mmss(Math.max(0, now - draft.restFrom) / 1000)}</b> / {mmss(draft.restTarget)} after {draft.restFor}
+            {(now - draft.restFrom) / 1000 >= draft.restTarget && <span style={{ color: HEX.run }}> · go</span>}
+          </div>
+        )}
+        {draft.exercises.map((e, ei) => {
+          const last = lastOf(e.name);
+          return (
+            <div key={e.key} className="liftcard">
+              <div className="row" style={{ alignItems: "baseline", gap: 8 }}>
+                <b style={{ fontSize: 15 }}>{e.name}</b>
+                {e.tier && <span className="pill">{e.tier}</span>}
+                {e.reps && <span className="note">{e.sets.length} × {e.reps}</span>}
+                <span style={{ flex: 1 }} />
+                <button className="del" onClick={() => moveEx(ei, -1)} title="Move up">↑</button>
+                <button className="del" onClick={() => moveEx(ei, 1)} title="Move down">↓</button>
+                <button className="del" onClick={() => delEx(ei)} title="Remove">×</button>
+              </div>
+              {last && <p className="note" style={{ margin: "2px 0" }}>Last time ({fmtDayLabel(last.date)}): {setsText(last.sets, wu)}</p>}
+              {e.suggestion && (
+                <p className="note" style={{ margin: "2px 0" }}>
+                  {e.suggestion.weight ? <><b style={{ color: HEX.lift }}>Try {e.suggestion.weight} {wu}</b> · </> : null}{e.suggestion.why}
+                  {e.suggestion.weight ? <button className="ghost" style={{ marginLeft: 8, padding: "1px 8px", fontSize: 12 }} onClick={() => useSuggestion(ei)}>Use</button> : null}
+                </p>
+              )}
+              <table className="sets"><tbody>
+                {e.sets.map((s, si) => (
+                  <tr key={si} className={s.done ? "setok" : ""}>
+                    <td className="note" style={{ width: 22 }}>{si + 1}</td>
+                    <td><input inputMode="decimal" value={s.weight} placeholder="bw" onChange={(ev) => setField(ei, si, "weight", ev.target.value)} /> <span className="note">{wu}</span></td>
+                    <td><input inputMode="numeric" value={s.reps} placeholder={e.target ? String(e.target) : e.reps === "max" ? "max" : ""} onChange={(ev) => setField(ei, si, "reps", ev.target.value)} /> <span className="note">reps</span></td>
+                    <td><button className="tick" aria-pressed={s.done} onClick={() => tick(ei, si)} style={s.done ? { background: HEX.lift, borderColor: HEX.lift, color: "#fff" } : undefined}>✓</button></td>
+                    <td><button className="del" onClick={() => delSet(ei, si)}>×</button></td>
+                  </tr>
+                ))}
+              </tbody></table>
+              <button className="ghost" style={{ marginTop: 4, padding: "2px 10px", fontSize: 12 }} onClick={() => addSet(ei)}>+ set</button>
+            </div>
+          );
+        })}
+        <div className="row" style={{ alignItems: "flex-end", marginTop: 4 }}>
+          <label className="f" style={{ flex: 1, minWidth: 180 }}>Add an exercise
+            <input list="lift-names" value={newEx} onChange={(e) => setNewEx(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addEx(); }} placeholder="Type or pick" />
+          </label>
+          <button className="ghost" onClick={addEx}>Add</button>
+        </div>
+        <label className="f" style={{ marginTop: 10 }}>Note
+          <textarea rows={2} value={draft.note || ""} onChange={(e) => upd((d) => { d.note = e.target.value; return d; })} />
+        </label>
+        <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button className="solid" onClick={finish}>Finish and save {toSave.length} set{toSave.length === 1 ? "" : "s"}</button>
+          <button className="danger" onClick={() => { if (confirm("Throw this workout away? Nothing from it will be saved.")) setDraft(null); }}>Discard</button>
+        </div>
+        <p className="note" style={{ marginTop: 8, color: "var(--faint)" }}>Saved as you go, so closing the app mid-workout loses nothing. Tap ✓ to log a set as planned (the grey number), or type the reps you did. Sets left blank are not saved.</p>
+      </div>
+    </div>
+  );
+
+  const Start = !draft && (
+    <div className="panel">
+      <h2>Start a workout <span className="hint">{fmtDayLabel(today)}</span></h2>
+      <div className="body">
+        {planLift && (
+          <p className="note" style={{ marginBottom: 10, color: "var(--ink)" }}>
+            Today's plan: <b>{planLift}</b>{planToday?.liftNote ? ` — ${planToday.liftNote}` : ""}
+            {planDay && <button className="solid" style={{ marginLeft: 10 }} onClick={() => start(planDay)}>Start {planDay.name}</button>}
+          </p>
+        )}
+        <div className="chips">
+          {days.map((d) => <button key={d.id} className="tchip" onClick={() => start(d)}>{d.name}</button>)}
+          <button className="tchip" onClick={() => start({ name: "Workout", exercises: [] })}>Empty workout</button>
+        </div>
+      </div>
+    </div>
+  );
+
+  const Days = (
+    <div className="panel">
+      <h2>Your days <span className="hint">tap one to edit</span></h2>
+      <div className="body">
+        {days.map((d) => (
+          <div key={d.id} className="liftcard">
+            <div className="row" style={{ alignItems: "baseline", gap: 8, cursor: "pointer" }} onClick={() => setOpenDay(openDay === d.id ? null : d.id)}>
+              <b>{d.name}</b><span className="note">{d.exercises.length} exercises · {d.type}</span>
+              <span style={{ flex: 1 }} /><span className="note">{openDay === d.id ? "▲" : "▼"}</span>
+            </div>
+            {openDay === d.id && (
+              <>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <label className="f" style={{ flex: 1, minWidth: 150 }}>Name<input value={d.name} onChange={(e) => updDay(d.id, (x) => { x.name = e.target.value; return x; })} /></label>
+                  <label className="f" style={{ width: 120 }}>Type
+                    <select value={d.type} onChange={(e) => updDay(d.id, (x) => { x.type = e.target.value; return x; })}>{LIFT_TYPES_DAY.map((t) => <option key={t}>{t}</option>)}</select>
+                  </label>
+                </div>
+                <div className="calwrap">
+                <table className="sets" style={{ marginTop: 8 }}>
+                  <thead><tr><th>Exercise</th><th>Tier</th><th>Sets</th><th>Reps</th><th>Rest s</th><th>+{wu}</th><th /></tr></thead>
+                  <tbody>
+                    {d.exercises.map((x, i) => (
+                      <tr key={i}>
+                        <td><input list="lift-names" style={{ width: 150 }} value={x.name} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].name = e.target.value; return y; })} /></td>
+                        <td><select value={x.tier || ""} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].tier = e.target.value; return y; })}><option value="">—</option><option>T1</option><option>T2</option></select></td>
+                        <td><input inputMode="numeric" style={{ width: 40 }} value={x.sets} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].sets = Number(e.target.value) || 1; return y; })} /></td>
+                        <td><input style={{ width: 54 }} value={x.reps} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].reps = e.target.value; return y; })} /></td>
+                        <td><input inputMode="numeric" style={{ width: 48 }} value={x.rest} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].rest = Number(e.target.value) || 60; return y; })} /></td>
+                        <td><input inputMode="decimal" style={{ width: 44 }} value={x.inc} onChange={(e) => updDay(d.id, (y) => { y.exercises[i].inc = Number(e.target.value) || 0; return y; })} /></td>
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          <button className="del" onClick={() => updDay(d.id, (y) => { if (i > 0) [y.exercises[i - 1], y.exercises[i]] = [y.exercises[i], y.exercises[i - 1]]; return y; })}>↑</button>
+                          <button className="del" onClick={() => updDay(d.id, (y) => { y.exercises.splice(i, 1); return y; })}>×</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                </div>
+                <p className="note" style={{ color: "var(--faint)" }}>Reps: a number, a range like 8-10, or "max". +{wu} is what gets added once every set hits the top of the range.</p>
+                <div className="row" style={{ marginTop: 6, gap: 8 }}>
+                  <button className="ghost" onClick={() => updDay(d.id, (y) => { y.exercises.push({ name: "", sets: 3, reps: "8-10", tier: "", rest: 90, inc: 5 }); return y; })}>+ exercise</button>
+                  <button className="solid" onClick={() => start(d)} disabled={!!draft}>Start this day</button>
+                  <button className="ghost" onClick={() => saveDays([...days, { ...structuredClone(d), id: newId("d"), name: `${d.name} copy` }])}>Duplicate</button>
+                  <button className="danger" onClick={() => { if (confirm(`Delete "${d.name}"? Workouts you logged with it stay.`)) saveDays(days.filter((y) => y.id !== d.id)); }}>Delete</button>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+        <div className="row" style={{ gap: 8 }}>
+          <button className="ghost" onClick={() => { const id = newId("d"); saveDays([...days, { id, name: "New day", type: "other", exercises: [] }]); setOpenDay(id); }}>+ New day</button>
+          <button className="ghost" onClick={() => { if (confirm("Put back the starting days? Your edits to days are lost; logged workouts stay.")) saveDays(DEFAULT_DAYS); }}>Restore starting days</button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // history: the exercise you pick, its trend and bests, and every workout
+  // one entry per exercise however it was capitalised ("Bench Press" from Strong, "Bench press" logged here), most-done first
+  const withHistory = useMemo(() => {
+    const m = new Map();
+    for (const l of lifts) { const k = String(l.exercise || "").trim().toLowerCase().replace(/\s+/g, " "); if (!k) continue; const cur = m.get(k) || { n: l.exercise, c: 0 }; cur.c++; m.set(k, cur); }
+    return [...m.values()].sort((a, b) => b.c - a.c).map((x) => x.n);
+  }, [lifts]);
+  const ex = histEx || withHistory[0] || null;
+  const hist = useMemo(() => (ex ? historyFor(lifts, ex) : []), [lifts, ex]);
+  const best = useMemo(() => (ex ? bests(lifts).get(ex.trim().toLowerCase().replace(/\s+/g, " ")) : null), [lifts, ex]);
+  const workouts = useMemo(() => workoutsFrom(lifts).slice(0, 20), [lifts]);
+  const weighted = hist.some((h) => h.top.weight > 0);
+  const History = (
+    <div className="panel">
+      <h2>History <span className="hint">{lifts.length} sets on file</span></h2>
+      <div className="body">
+        {!ex ? <p className="note">Nothing logged yet. Finish a workout and it shows here, along with anything imported from Strong on the Data tab.</p> : (
+          <>
+            <label className="f" style={{ maxWidth: 280 }}>Exercise
+              <select value={ex} onChange={(e) => setHistEx(e.target.value)}>{withHistory.map((n) => <option key={n}>{n}</option>)}</select>
+            </label>
+            {best && weighted && (
+              <p className="note" style={{ margin: "8px 0", color: "var(--ink)" }}>
+                Heaviest <b>{best.heaviest} {wu}</b> ({fmtDayLabel(best.heaviestDate)}) · best estimated 1RM <b>{Math.round(best.e1rm)} {wu}</b> ({fmtDayLabel(best.e1rmDate)})
+              </p>
+            )}
+            {hist.length > 1 && (
+              <div style={{ width: "100%", height: 200 }}>
+                <ResponsiveContainer>
+                  <LineChart data={hist.map((h) => ({ date: h.date.slice(5), e1rm: h.e1rm, top: h.top.weight, reps: h.reps }))} margin={{ top: 8, right: 12, bottom: 0, left: -10 }}>
+                    <CartesianGrid stroke="var(--grid)" vertical={false} />
+                    <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--soft)" }} />
+                    <YAxis tick={{ fontSize: 11, fill: "var(--soft)" }} domain={["auto", "auto"]} />
+                    <Tooltip />
+                    {weighted ? <Line type="monotone" dataKey="e1rm" name="Estimated 1RM" stroke={HEX.lift} strokeWidth={2} dot={{ r: 3 }} />
+                      : <Line type="monotone" dataKey="reps" name="Total reps" stroke={HEX.lift} strokeWidth={2} dot={{ r: 3 }} />}
+                    {weighted && <Line type="monotone" dataKey="top" name="Top set" stroke="var(--soft)" strokeDasharray="4 3" dot={false} />}
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+            <table style={{ marginTop: 8 }}>
+              <thead><tr><th>Date</th><th>Workout</th><th>Sets</th><th className="num">{weighted ? "Est. 1RM" : "Reps"}</th></tr></thead>
+              <tbody>
+                {hist.slice().reverse().slice(0, 10).map((h) => (
+                  <tr key={h.key}><td style={{ whiteSpace: "nowrap" }}>{fmtDayLabel(h.date)}</td><td>{h.workout}{h.tier ? ` · ${h.tier}` : ""}</td><td>{setsText(h.sets, wu)}</td><td className="num">{weighted ? (h.e1rm ? Math.round(h.e1rm) : "—") : h.reps}</td></tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="divline" />
+            <h3 style={{ margin: "0 0 6px", fontSize: 13 }}>Workouts</h3>
+            {workouts.map((w) => (
+              <div key={w.key} className="runline">
+                <span className="tag lift">{w.source === "log" ? "logged" : "Strong"}</span>
+                <b>{w.name}</b>
+                <span className="note">{fmtDayLabel(w.date)} · {w.exercises.length} exercise{w.exercises.length === 1 ? "" : "s"} · {w.sets} sets{w.volume ? ` · ${Math.round(w.volume).toLocaleString()} ${wu} moved` : ""}</span>
+                <span style={{ flex: 1 }} />
+                <button className="ghost" style={{ padding: "1px 8px", fontSize: 12 }} disabled={!!draft} onClick={() => { setDraft(reopenWorkout(lifts, w.key)); setView("log"); }}>Edit</button>
+                <button className="del" onClick={() => { if (confirm(`Delete ${w.name} on ${fmtDayLabel(w.date)} (${w.sets} sets)?`)) setLifts(lifts.filter((l) => (l.workoutId || `${l.date}|${l.workout}`) !== w.key)); }}>×</button>
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      <datalist id="lift-names">{names.map((n) => <option key={n} value={n} />)}</datalist>
+      <div className="seg" style={{ marginBottom: 12 }}>
+        {[["log", draft ? "Workout in progress" : "Log"], ["days", "Your days"], ["history", "History"]].map(([k, l]) => (
+          <button key={k} aria-pressed={view === k} onClick={() => setView(k)}>{l}</button>
+        ))}
+      </div>
+      {view === "log" && (draft ? Logger : Start)}
+      {view === "days" && Days}
+      {view === "history" && History}
+    </>
+  );
+}
+
+function CalendarWrap({ doses, sleep, sessions, days, settings, setSettings, planned, setPlanned, onLogLift }) {
   const daily = useDaily({ doses, sleep, sessions, days, settings });
-  return <Calendar daily={daily} settings={settings} setSettings={setSettings} planned={planned} setPlanned={setPlanned} />;
+  return <Calendar daily={daily} settings={settings} setSettings={setSettings} planned={planned} setPlanned={setPlanned} onLogLift={onLogLift} />;
 }
 
 function SpendDashWrap({ doses, sleep, sessions, days, spend, setSpend, settings, setSettings, range }) {
@@ -3568,7 +3888,7 @@ function PlanChat({ settings, setSettings, planned, setPlanned }) {
    between now and the race; after that nothing recomputes behind you — you edit days,
    drag them, or ask the chat to change them, and what you actually ran is layered on
    top from the log. History reaches back as far as you have run. */
-function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
+function Calendar({ daily, settings, setSettings, planned, setPlanned, onLogLift }) {
   const today = toDayKey(new Date());
   const u = settings.distanceUnit;
   const allRaces = settings.races || [];
@@ -3900,6 +4220,9 @@ function Calendar({ daily, settings, setSettings, planned, setPlanned }) {
                   {plan?.lift && (
                     <p className="note" style={{ color: "var(--ink)" }}>
                       <span className="tag lift">lift</span> <b>{plan.lift}</b>{plan.liftNote ? ` — ${plan.liftNote}` : ""}
+                      {onLogLift && pick.date <= today && (
+                        <button className="ghost" style={{ marginLeft: 10, padding: "1px 10px", fontSize: 12 }} onClick={() => onLogLift({ name: plan.lift, date: pick.date })}>Log this lift</button>
+                      )}
                     </p>
                   )}
                   {pick.runs.length > 0 && (
@@ -4243,7 +4566,7 @@ function IntakeDash({ doses, sleep, sessions, days, settings, range }) {
 /* Data                                                               */
 /* ================================================================== */
 
-function Data({ state, setSleep, setSessions, setLifts, setDoses, setDays, setSpend, settings, setSettings, resetAll, storageOk }) {
+function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setDoses, setDays, setSpend, settings, setSettings, resetAll, storageOk }) {
   const [source, setSource] = useState("garmin");
   const [text, setText] = useState("");
   const [msg, setMsg] = useState(null);
@@ -4302,6 +4625,7 @@ function Data({ state, setSleep, setSessions, setLifts, setDoses, setDays, setSp
         if (d.sleep) setSleep(d.sleep);
         if (d.sessions) setSessions(d.sessions);
         if (d.lifts) setLifts(d.lifts);
+        if (d.liftDays && setLiftDays) setLiftDays(d.liftDays);
         if (d.days) setDays(d.days);
         if (d.spend) setSpend(d.spend);
         if (d.settings) setSettings(withDefaults(d.settings));
@@ -4813,6 +5137,9 @@ export default function HealthLog({ email, onSignOut }) {
   const [sleep, setSleep] = useState([]);
   const [manualSessions, setManualSessions] = useState([]);
   const [lifts, setLifts] = useState([]);
+  const [liftDays, setLiftDays] = useState([]);      // the days you have built (seeded on first load)
+  const [liftDraft, setLiftDraft] = useState(null);  // a workout in progress, saved as you go
+  const [liftStart, setLiftStart] = useState(null);  // "Log this lift" from the calendar
   const [days, setDays] = useState([]);
   const [spend, setSpend] = useState([]);
   const [planned, setPlanned] = useState([]);   // the training plan, once generated: editable records
@@ -4821,11 +5148,13 @@ export default function HealthLog({ email, onSignOut }) {
 
   useEffect(() => {
     (async () => {
-      const [d, s, se, l, st, dy, sp, pl, wl] = await Promise.all([
+      const [d, s, se, l, st, dy, sp, pl, wl, ld, lr] = await Promise.all([
         store.get(KEYS.doses), store.get(KEYS.sleep), store.get(KEYS.sessions),
         store.get(KEYS.lifts), store.get(KEYS.settings), store.get(KEYS.days), store.get(KEYS.spend),
-        store.get(KEYS.plan), store.get(KEYS.wellness),
+        store.get(KEYS.plan), store.get(KEYS.wellness), store.get(KEYS.liftDays), store.get(KEYS.liftDraft),
       ]);
+      setLiftDays(Array.isArray(ld) && ld.length ? ld : DEFAULT_DAYS);
+      if (lr && lr.exercises) setLiftDraft(lr);
       if (pl) setPlanned(pl);
       if (wl) setWellness(wl);
       if (dy) setDays(dy);
@@ -4856,6 +5185,8 @@ export default function HealthLog({ email, onSignOut }) {
   useEffect(() => { save(KEYS.sleep, sleep); }, [sleep, save]);
   useEffect(() => { save(KEYS.sessions, manualSessions); }, [manualSessions, save]);
   useEffect(() => { save(KEYS.lifts, lifts); }, [lifts, save]);
+  useEffect(() => { save(KEYS.liftDays, liftDays); }, [liftDays, save]);
+  useEffect(() => { save(KEYS.liftDraft, liftDraft); }, [liftDraft, save]);
   useEffect(() => { save(KEYS.days, days); }, [days, save]);
   useEffect(() => { save(KEYS.spend, spend); }, [spend, save]);
   useEffect(() => { save(KEYS.plan, planned); }, [planned, save]);
@@ -4913,7 +5244,7 @@ export default function HealthLog({ email, onSignOut }) {
   const raceDate = nextRace ? fromDayKey(nextRace.date) : null;
   const daysOut = raceDate ? Math.ceil((raceDate - new Date()) / 864e5) : null;
 
-  const tabs = [["log", "Log"], ["overview", "Overview"], ["sleep", "Sleep"], ["training", "Training"], ["intake", "Intake"], ["wellness", "Wellness"], ["calendar", "Calendar"], ["races", "Races"], ["spend", "Spend"], ["data", "Data"]];
+  const tabs = [["log", "Log"], ["overview", "Overview"], ["sleep", "Sleep"], ["training", "Training"], ["lifting", "Lifting"], ["intake", "Intake"], ["wellness", "Wellness"], ["calendar", "Calendar"], ["races", "Races"], ["spend", "Spend"], ["data", "Data"]];
 
   if (!loaded) {
     return <div className={`hl t-${theme}`}><style>{CSS}</style><div className="wrap"><p className="note">Opening your log…</p></div></div>;
@@ -4959,6 +5290,8 @@ export default function HealthLog({ email, onSignOut }) {
         )}
         {tab === "overview" && <Boundary where="Overview"><Overview doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} goLog={goLog} /></Boundary>}
         {tab === "sleep" && <Boundary where="Sleep"><SleepDash doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} /></Boundary>}
+        {tab === "lifting" && <Boundary where="Lifting"><LiftingTab lifts={lifts} setLifts={setLifts} liftDays={liftDays} setLiftDays={setLiftDays}
+          draft={liftDraft} setDraft={setLiftDraft} settings={settings} planned={planned} startRequest={liftStart} clearStartRequest={() => setLiftStart(null)} /></Boundary>}
         {tab === "training" && <Boundary where="Training"><TrainingDash sessions={sessions} days={days} doses={doses} sleep={sleep} settings={settings} setSettings={setSettings} range={range} /></Boundary>}
         {tab === "intake" && <Boundary where="Intake"><IntakeDash doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} /></Boundary>}
         {tab === "wellness" && (
@@ -4974,7 +5307,7 @@ export default function HealthLog({ email, onSignOut }) {
         {tab === "calendar" && (
           <Boundary where="The calendar">
             <CalendarWrap doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} setSettings={setSettings}
-                          planned={planned} setPlanned={setPlanned} />
+                          planned={planned} setPlanned={setPlanned} onLogLift={(req) => { setLiftStart(req); setTab("lifting"); }} />
           </Boundary>
         )}
         {tab === "spend" && (
@@ -4985,7 +5318,7 @@ export default function HealthLog({ email, onSignOut }) {
         )}
         {tab === "data" && (
           <Boundary where="The data tab">
-          <Data state={{ doses, sleep, sessions: manualSessions, lifts, days, spend, plan: planned, settings }} setSleep={setSleep} setSessions={setManualSessions}
+          <Data state={{ doses, sleep, sessions: manualSessions, lifts, liftDays, days, spend, plan: planned, settings }} setLiftDays={setLiftDays} setSleep={setSleep} setSessions={setManualSessions}
                 setLifts={setLifts} setDoses={setDoses} setDays={setDays} setSpend={setSpend} settings={settings} setSettings={setSettings}
                 resetAll={resetAll} storageOk={storageOk} />
           </Boundary>

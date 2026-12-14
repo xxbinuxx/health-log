@@ -72,7 +72,15 @@ export function positionsFrom(text) {
     const cells = split(lines[i]).map((c) => c.toLowerCase());
     if (cells.includes("symbol") && cells.some((c) => /^(shares|quantity|qty( #)?)$/.test(c))) { hi = i; h = cells; break; }
   }
-  if (hi < 0) return { error: "Couldn't find a table with Symbol and Shares (or Quantity) columns in this file." };
+  // E*TRADE puts an account summary above the positions, with the value it calculates itself
+  // (cash, options and margin included). That is the account's exact value, so it is kept.
+  let accountValue = null;
+  for (let i = 0; i < (hi < 0 ? lines.length : hi); i++) {
+    const c = split(lines[i]).map((x) => x.toLowerCase());
+    const k = c.findIndex((x) => /^(net account value|total account value|account value)( \$)?$/.test(x));
+    if (k >= 0 && lines[i + 1]) { const v = num(split(lines[i + 1])[k]); if (v != null) { accountValue = v; break; } }
+  }
+  if (hi < 0) return accountValue != null ? { holdings: [], cash: 0, accountValue } : { error: "Couldn't find a table with Symbol and Shares (or Quantity) columns in this file." };
   const iSym = h.indexOf("symbol");
   const iQty = h.findIndex((c) => /^(shares|quantity|qty( #)?)$/.test(c));
   const iVal = h.findIndex((c) => /^(total value|market value|value( \$)?|current value)$/.test(c));
@@ -100,8 +108,8 @@ export function positionsFrom(text) {
     cur.shares += qty; cur.lastValue += val ?? 0;
     holdings.set(sym, cur);
   }
-  if (!holdings.size && !cash && !fixed.length) return { error: "Found the table but no positions in it." };
-  return { holdings: [...[...holdings.values()].map((x) => ({ ...x, shares: Math.round(x.shares * 1e6) / 1e6 })), ...fixed.map((x) => ({ ...x, lastValue: x.fixedValue }))], cash: Math.round(cash * 100) / 100, unpriceable: fixed.length };
+  if (!holdings.size && !cash && !fixed.length && accountValue == null) return { error: "Found the table but no positions in it." };
+  return { holdings: [...[...holdings.values()].map((x) => ({ ...x, shares: Math.round(x.shares * 1e6) / 1e6 })), ...fixed.map((x) => ({ ...x, lastValue: x.fixedValue }))], cash: Math.round(cash * 100) / 100, unpriceable: fixed.length, accountValue };
 }
 
 /* What a holdings account is worth at a set of prices. A ticker with no price is reported, not
@@ -156,6 +164,17 @@ export function series(balances, accounts) {
     }
     row.total = Math.round(total * 100) / 100; row.accounts = n;
     return row;
+  }).map((row, _, all) => {
+    // complete once every account that has any data has started; before that the total is partial
+    const started = ids.filter((id) => all.some((r) => r[id] !== undefined)).length;
+    row.complete = row.accounts === started;
+    row.totalComplete = row.complete ? row.total : null;
+    row.totalPartial = row.complete ? null : row.total;
+    return row;
+  }).map((row, i, all) => {
+    // join the dashed partial line to the solid one where they meet
+    if (row.complete && i > 0 && !all[i - 1].complete) row.totalPartial = row.total;
+    return row;
   });
 }
 
@@ -164,14 +183,21 @@ export function latest(balances, accountId) {
   const list = (balances || []).filter((b) => b.accountId === accountId).sort((a, b) => (a.date < b.date ? -1 : 1));
   return list[list.length - 1] || null;
 }
-export function changeOver(rows, days, key = "total") {
+export function changeOver(rows, days) {
+  // Compares like with like: only accounts with a value at both ends count, so an account whose
+  // history starts later (E*TRADE from its first import) never shows up as a gain.
   if (!rows.length) return null;
   const end = rows[rows.length - 1];
   const cut = new Date(`${end.date}T12:00:00Z`); cut.setUTCDate(cut.getUTCDate() - days);
   const ck = cut.toISOString().slice(0, 10);
   const start = [...rows].reverse().find((r) => r.date <= ck);
-  if (!start || start[key] == null || end[key] == null) return null;
-  return { from: start.date, delta: Math.round((end[key] - start[key]) * 100) / 100, pct: start[key] ? (end[key] - start[key]) / Math.abs(start[key]) : null };
+  if (!start) return null;
+  const meta = new Set(["date", "total", "accounts", "complete", "totalComplete", "totalPartial"]);
+  const ids = Object.keys(end).filter((k) => !meta.has(k));
+  const both = ids.filter((id) => start[id] !== undefined && end[id] !== undefined);
+  if (!both.length) return null;
+  const a = both.reduce((x, id) => x + start[id], 0), b = both.reduce((x, id) => x + end[id], 0);
+  return { from: start.date, delta: Math.round((b - a) * 100) / 100, pct: a ? (b - a) / Math.abs(a) : null, excluded: ids.filter((id) => !both.includes(id)) };
 }
 
 /* A positions file shows prices from the last close (or the trading day so far), so on a weekend
@@ -185,7 +211,8 @@ export function tradingDay(key) {
 
 /* What the tab shows for each account and day, when more than one source has a value:
    what you typed, then the evening's priced snapshot, then an imported file. */
-const RANK = { manual: 3, priced: 2, "chase-csv": 1, "positions-file": 1, statement: 1 };
+// the broker's own account value (cash, options and margin included) beats our holdings × close on its day
+const RANK = { manual: 3, "broker-value": 2.5, priced: 2, "chase-csv": 1, "positions-file": 1, statement: 1, rebuilt: 1 };
 export function combine(priced, own) {
   const m = new Map();
   for (const b of [...(priced || []), ...(own || [])]) {
@@ -257,4 +284,131 @@ export function participantStatement(text) {
     return { date, value: Math.round(series.reduce((s, f) => s + valueAt(f.obs, date), 0) * 100) / 100, exact };
   });
   return { points, ending, funds: series.map((f) => ({ name: f.name, rows: f.obs.length, value: Math.round(valueAt(f.obs, dates[dates.length - 1]) * 100) / 100 })).filter((f) => f.value), valueAt: (name, d) => valueAt(series.find((f) => f.name === name).obs, d), series };
+}
+
+/* ------------------------------------------------------------------ */
+/* E*TRADE (Morgan Stanley layout) transaction history                 */
+/* ------------------------------------------------------------------ */
+/* Replaying every transaction from an empty account gives the exact shares and cash held on any
+   date; weekly closing prices then turn that into the account's value week by week. Three things
+   in E*TRADE's file need care, all seen in a real export:
+   - option trades carry the underlying's symbol (SPY, TSLA) with the contract count as quantity,
+     so they are kept apart from shares and valued at cost while open
+   - a reorganisation delivers shares out under one identifier (a CUSIP) and receives them back
+     under the ticker, so the two are treated as the same holding
+   - the file runs newest first, so within a day it is reversed before replaying (a same-day buy
+     then sell would otherwise look like selling shares not yet owned) */
+export function etradeActivity(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const split = (line) => { const out = []; let cur = "", q = false; for (const ch of line) { if (ch === '"') q = !q; else if (ch === "," && !q) { out.push(cur); cur = ""; } else cur += ch; } out.push(cur); return out.map((s) => s.trim()); };
+  const hi = lines.findIndex((l) => { const c = split(l).map((x) => x.toLowerCase()); return c.includes("activity/trade date") && c.includes("activity type") && c.includes("amount $"); });
+  if (hi < 0) return null;
+  const h = split(lines[hi]).map((x) => x.toLowerCase());
+  const I = { date: h.indexOf("activity/trade date"), type: h.indexOf("activity type"), desc: h.indexOf("description"), sym: h.indexOf("symbol"), qty: h.indexOf("quantity #"), price: h.indexOf("price $"), amt: h.indexOf("amount $") };
+  let label = "", from = null, to = null, total = null;
+  for (let i = 0; i < hi; i++) {
+    const m = lines[i].match(/Account Activity for (.+?) from (\d{4}-\d{2}-\d{2}) to (\d{4}-\d{2}-\d{2})/);
+    if (m) { label = m[1].trim(); from = m[2]; to = m[3]; }
+    const t = split(lines[i]); if (/^total:?$/i.test(t[0]) && num(t[1]) != null) total = num(t[1]);
+  }
+  const raw = [];
+  for (let i = hi + 1; i < lines.length; i++) {
+    const c = split(lines[i]);
+    const date = /^\d{2}\/\d{2}\/\d{4}$/.test(c[I.date] || "") ? parseDate(c[I.date]) : null;
+    if (!date) continue;
+    const sym = (c[I.sym] || "").replace(/^--$/, "");
+    const desc = c[I.desc] || "", type = c[I.type] || "";
+    raw.push({ date, type, desc, symbol: sym, qty: num(c[I.qty]) || 0, price: num(c[I.price]), amount: num(c[I.amt]) || 0,
+      option: /to (open|close)$/i.test(type) || /^(PUT|CALL)\s/.test(desc) });
+  }
+  // oldest first; within a day, the reverse of the file's order
+  const txns = raw.reverse().map((t, i) => ({ ...t, seq: i })).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.seq - b.seq));
+  // an id per transaction, so overlapping downloads merge without double counting (identical rows on one day are told apart by their count)
+  const seen = new Map();
+  for (const t of txns) { const k = `${t.date}|${t.type}|${t.symbol}|${t.qty}|${t.amount}|${t.desc}`; const n = (seen.get(k) || 0) + 1; seen.set(k, n); t.id = `${k}|${n}`; }
+  const sum = Math.round(txns.reduce((s, t) => s + t.amount, 0) * 100) / 100;
+  return { label, from, to, total, sum, ties: total == null ? null : Math.abs(sum - total) < 0.01, txns };
+}
+
+/* Merge a new download into what is already on file (oldest first). */
+export function mergeTxns(existing, incoming) {
+  const m = new Map((existing || []).map((t) => [t.id, t]));
+  let added = 0;
+  for (const t of incoming) if (!m.has(t.id)) { m.set(t.id, t); added++; }
+  return { txns: [...m.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.seq ?? 0) - (b.seq ?? 0))), added };
+}
+
+/* Holdings and cash on any date, replayed from an empty account. */
+export function replay(txns) {
+  const alias = {};
+  for (const t of txns) if (/delivered out/i.test(t.type)) {
+    const mate = txns.find((u) => /received in/i.test(u.type) && u.date === t.date && u.symbol && u.symbol !== t.symbol);
+    if (mate) alias[t.symbol] = mate.symbol;
+  }
+  const problems = [];
+  const stateAt = (date) => {
+    const shares = {}, options = {}; let cash = 0;
+    for (const t of txns) {
+      if (t.date > date) break;
+      cash += t.amount;
+      if (!t.qty) continue;
+      if (t.option) { const k = t.desc.replace(/\s+/g, " "); const o = options[k] || { qty: 0, cost: 0 }; o.qty += t.qty; o.cost -= t.amount; options[k] = o; continue; }
+      const s = alias[t.symbol] || t.symbol;
+      shares[s] = (shares[s] || 0) + t.qty;
+    }
+    for (const k of Object.keys(shares)) if (Math.abs(shares[k]) < 1e-6) delete shares[k]; else shares[k] = Math.round(shares[k] * 1e6) / 1e6;
+    for (const k of Object.keys(options)) if (Math.abs(options[k].qty) < 1e-9) delete options[k];
+    return { shares, options, cash: Math.round(cash * 100) / 100 };
+  };
+  // walk once to catch anything that goes below zero, which would mean a transaction is missing
+  const run = {};
+  for (const t of txns) {
+    if (!t.qty || t.option) continue;
+    const s = alias[t.symbol] || t.symbol;
+    run[s] = (run[s] || 0) + t.qty;
+    if (run[s] < -1e-6) problems.push(`${s} went to ${Math.round(run[s] * 1000) / 1000} shares on ${t.date}: an earlier transaction may be missing (download an earlier year too)`);
+  }
+  const last = txns.length ? txns[txns.length - 1].date : null;
+  // only tickers held over at least one Friday need weekly prices (a same-day round trip never does)
+  const held = new Set();
+  if (txns.length) {
+    const d = new Date(`${txns[0].date}T12:00:00Z`);
+    while (d.getUTCDay() !== 5) d.setUTCDate(d.getUTCDate() + 1);
+    const stop = new Date(`${last}T12:00:00Z`); stop.setUTCDate(stop.getUTCDate() + 7);
+    const st = {}; let k = 0;
+    for (; d <= stop; d.setUTCDate(d.getUTCDate() + 7)) {
+      const key = d.toISOString().slice(0, 10);
+      for (; k < txns.length && txns[k].date <= key; k++) { const t = txns[k]; if (!t.qty || t.option) continue; const s2 = alias[t.symbol] || t.symbol; st[s2] = (st[s2] || 0) + t.qty; }
+      for (const [s2, q] of Object.entries(st)) if (Math.abs(q) > 1e-6) held.add(s2);
+    }
+  }
+  const tickers = [...held].filter((s2) => /^[A-Z][A-Z0-9.\-]{0,9}$/.test(s2)).sort();
+  return { alias, problems, stateAt, end: last ? stateAt(last) : { shares: {}, options: {}, cash: 0 }, first: txns[0]?.date || null, last, tickers };
+}
+
+/* The account's value at each weekly close since its first transaction. A week where a holding has
+   no price is left out (and named) rather than valued at zero; an option open over a weekend is
+   counted at what was paid for it, and flagged. */
+export function weeklyHistory(txns, weekly, { until } = {}) {
+  const r = replay(txns);
+  if (!r.first) return { points: [], skipped: [], r };
+  const end = until || r.last;
+  const dates = [...new Set(Object.values(weekly || {}).flatMap((w) => Object.keys(w?.closes || {})))].filter((d) => d >= r.first && d <= end).sort();
+  const priceOn = (sym, d) => {
+    const closes = weekly?.[sym]?.closes; if (!closes) return null;
+    if (closes[d] != null) return closes[d];
+    const back = new Date(`${d}T12:00:00Z`); back.setUTCDate(back.getUTCDate() - 10);
+    const ok = Object.keys(closes).filter((x) => x <= d && x >= back.toISOString().slice(0, 10)).sort().pop();   // a holiday-shortened week
+    return ok ? closes[ok] : null;
+  };
+  const points = [], skipped = [];
+  for (const d of dates) {
+    const s = r.stateAt(d);
+    const missing = Object.keys(s.shares).filter((sym) => priceOn(sym, d) == null);
+    if (missing.length) { skipped.push({ date: d, missing }); continue; }
+    const optCost = Object.values(s.options).reduce((x, o) => x + o.cost, 0);
+    const value = Object.entries(s.shares).reduce((x, [sym, q]) => x + q * priceOn(sym, d), 0) + s.cash + optCost;
+    points.push({ date: d, value: Math.round(value * 100) / 100, ...(Object.keys(s.options).length ? { options: Object.keys(s.options) } : {}) });
+  }
+  return { points, skipped, r };
 }

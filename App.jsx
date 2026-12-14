@@ -9,7 +9,7 @@ import { RACE_WINDOWS, nextOpening, openingSoon, openingInstant, icsFor } from "
 import { runBackfill, cooldownFor, estimate, DEFAULT_GAP_MS } from "./garminBackfill";
 import { mergeRemoteByDate, changedFields } from "./mergeRemote";
 import { inferRunType } from "./runType";
-import { DEFAULT_ACCOUNTS, chaseBalances, positionsFrom, mergeBalances, series, latest, changeOver, newAccountId, combine, tradingDay, participantStatement, etradeActivity, mergeTxns, replay, weeklyHistory } from "./money";
+import { DEFAULT_ACCOUNTS, chaseBalances, positionsFrom, mergeBalances, series, latest, changeOver, newAccountId, combine, tradingDay, participantStatement, etradeActivity, mergeTxns, replay, routeEtrade, etradeGuard, historyNeeds } from "./money";
 import { DEFAULT_DAYS, LIFT_TYPES as LIFT_TYPES_DAY, historyFor, bests, workoutsFrom, exerciseNames, startWorkout, exerciseDraft, finishWorkout, reopenWorkout, newId } from "./lifting";
 import { currentFitness, fitnessZones, paceFor, parseClock } from "./fitness";
 import { buildSeason, LIFT } from "./season";
@@ -35,6 +35,7 @@ const KEYS = {
   liftDays: "hl2:liftDays", liftDraft: "hl2:liftDraft",
   // net worth: accounts and balances are yours (the browser writes them); prices and priced balances are the server's
   accounts: "hl2:accounts", balances: "hl2:balances", pricedBalances: "hl2:pricedBalances", prices: "hl2:prices", weekly: "hl2:weekly",
+  rebuilt: "hl2:rebuiltBalances", historyStatus: "hl2:historyStatus",   // written by the server, read here
 };
 
 /* ================================================================== */
@@ -585,7 +586,7 @@ const CSS = `
 /* ================================================================== */
 
 /* Calls one of our Netlify functions with the signed-in session attached. */
-async function callFn(path, { method = "GET", body } = {}) {
+async function callFn(path, { method = "GET", body, soft = false } = {}) {
   const { data } = await supabase.auth.getSession();
   const r = await fetch(path, {
     method,
@@ -596,6 +597,9 @@ async function callFn(path, { method = "GET", body } = {}) {
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   const j = await r.json().catch(() => ({ error: "The server did not reply. Is the latest version deployed?" }));
+  // soft: a reply that carries an error ("today's limit is used up", "ticker not carried") is handed back
+  // for the caller to read, rather than thrown. Only a failed request with no reply is thrown.
+  if (soft) { if (!r.ok && !j.error) j.error = `Request failed (${r.status})`; return j; }
   if (!r.ok || j.error) throw new Error(j.error || `Request failed (${r.status})`);
   return j;
 }
@@ -3155,51 +3159,39 @@ const usd = (v) => (v == null ? "—" : `${v < 0 ? "−" : ""}$${Math.abs(Math.r
 const SOURCE = { "chase-csv": "from a Chase file", priced: "priced at the close", manual: "typed", "positions-file": "from a positions file", "broker-value": "the broker's account value", statement: "from a plan statement", rebuilt: "rebuilt from transactions" };
 const ACCT_COLORS = ["#0072B2", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#D55E00"];
 
-/* Transactions on an account: what the replay says it holds, and building its weekly history.
-   Weekly closes are fetched one ticker per request, 13 seconds apart, for the free tier. */
-function TxnHistoryBlock({ a, weekly, busy, setBusy, setMsg, addBalances, refreshServer }) {
+/* One line on where an account's rebuilt history stands, from the status the server saved. */
+function historyLine(st) {
+  if (!st) return "not built yet";
+  if (st.waiting) return `${st.built} of ${st.weeks} weeks so far; waiting for weekly prices for ${st.pending.join(", ")}. The evening job carries on by itself.`;
+  return `${st.built} weeks${st.from ? ` from ${fmtDayLabel(st.from)}, ${st.from.slice(0, 4)}` : ""}${st.to ? ` to ${fmtDayLabel(st.to)}, ${st.to.slice(0, 4)}` : ""}` +
+    `${st.opened ? `, and $0 before the account was funded` : ""}${st.approxWeeks ? `; ${st.approxWeeks} week${st.approxWeeks === 1 ? "" : "s"} use your own trade prices for ${st.failed.join(", ")}, which the price service doesn't carry` : ""}.`;
+}
+
+/* Transactions on an account: what the replay says it holds, and where its history stands. */
+function TxnHistoryBlock({ a, status, weekly, busy, onBuild }) {
   const r = useMemo(() => replay(a.transactions || []), [a.transactions]);
-  const need = r.tickers.filter((t) => !weekly?.[t]?.closes);
-  const build = async () => {
-    let w = weekly || {};
-    const done = [], failed = [];
-    try {
-      for (let i = 0; i < need.length; i++) {
-        setBusy(`${a.name}: weekly prices for ${need[i]} (${i + 1} of ${need.length})${i ? " — pausing between requests for the free tier" : ""}`);
-        if (i) await new Promise((res) => setTimeout(res, 13000));
-        const x = await callFn(`/.netlify/functions/prices-sync?weekly=${encodeURIComponent(need[i])}`);
-        if (x.premium) { setMsg({ ok: false, text: `The price service says weekly history needs a paid plan, so the past can't be rebuilt this way for free. (${x.error})` }); return; }
-        if (x.rateLimited) { failed.push(`${need[i]} (the day's free requests are used up: press Build again tomorrow to carry on)`); break; }
-        (x.weeks ? done : failed).push(x.weeks ? need[i] : `${need[i]}: ${x.error}`);
-      }
-      const fresh = await refreshServer();
-      w = fresh?.weekly || w;
-      const h = weeklyHistory(a.transactions, w);
-      if (h.points.length) addBalances(h.points.map((p) => ({ date: p.date, accountId: a.id, value: p.value, source: "rebuilt", estimated: true })), `${a.name}: ${h.points.length} weekly values rebuilt from ${fmtDayLabel(h.points[0].date)}, ${h.points[0].date.slice(0, 4)}`);
-      if (failed.length || h.skipped.length) setMsg({ ok: false, text: `${h.points.length} weeks rebuilt.${failed.length ? ` Not priced: ${failed.join("; ")}.` : ""}${h.skipped.length ? ` ${h.skipped.length} week${h.skipped.length === 1 ? "" : "s"} left out because a holding had no price (${[...new Set(h.skipped.flatMap((x) => x.missing))].join(", ")}).` : ""}` });
-    } catch (e) { setMsg({ ok: false, text: String(e.message || e) }); }
-    finally { setBusy(""); }
-  };
+  const need = useMemo(() => historyNeeds(a, weekly), [a, weekly]);
   const held = Object.entries(r.end.shares);
   return (
     <div className="liftcard" style={{ marginBottom: 10 }}>
       <p className="note" style={{ color: "var(--ink)", margin: 0 }}>
-        <b>{(a.transactions || []).length} transactions</b> on file, {fmtDayLabel(r.first)}, {r.first?.slice(0, 4)} to {fmtDayLabel(r.last)}, {r.last?.slice(0, 4)}.
-        Replayed, they say the account holds {held.length ? held.map(([s, q]) => `${s} ${q}`).join(", ") : "no shares"} and {usd(r.end.cash)} cash{Object.keys(r.end.options).length ? `, plus ${Object.keys(r.end.options).length} open option position${Object.keys(r.end.options).length === 1 ? "" : "s"} at cost` : ""}.
+        <b>{(a.transactions || []).length} transactions</b>{a.acctNo ? ` for account …${a.acctNo}` : ""}, {fmtDayLabel(r.first)}, {r.first?.slice(0, 4)} to {fmtDayLabel(r.last)}, {r.last?.slice(0, 4)}.
+        Replayed, they say it holds {held.length ? held.map(([sym, q]) => `${sym} ${q}`).join(", ") : "no shares"} and {usd(r.end.cash)} cash{Object.keys(r.end.options).length ? `, plus ${Object.keys(r.end.options).length} open option position${Object.keys(r.end.options).length === 1 ? "" : "s"} at cost` : ""}.
       </p>
       {r.problems.map((p, i) => <p key={i} className="note flag" style={{ margin: "4px 0 0" }}>{p}</p>)}
+      <p className="note" style={{ margin: "6px 0 0" }}><b>History:</b> {historyLine(status)}</p>
       <div className="row" style={{ gap: 8, marginTop: 8, alignItems: "center" }}>
-        <button className="solid" disabled={!!busy || !r.tickers.length} onClick={build}>{need.length ? "Build weekly history" : "Rebuild weekly history"}</button>
-        <span className="note">{r.tickers.length - need.length} of {r.tickers.length} tickers have weekly prices{need.length ? ` · about ${Math.ceil((need.length * 13) / 60)} min to fetch the rest` : ""}</span>
+        <button className="solid" disabled={!!busy || !need.tickers.length} onClick={onBuild}>{need.pending.length ? "Fetch prices and rebuild now" : "Rebuild now"}</button>
+        <span className="note">{need.have.length} of {need.tickers.length} tickers have weekly prices{need.failed.length ? `; ${need.failed.join(", ")} not carried by the price service` : ""}</span>
       </div>
       <p className="note" style={{ color: "var(--faint)", marginTop: 6 }}>
-        Shares and cash are exact on every date; each week is valued at that week's closing prices. Options are left at cost while open. Download each new stretch of transactions and import it here to keep both the holdings and the history current.
+        Shares and cash are exact on every date; each week is valued at that week's closing prices, options at cost while open. History builds by itself after an import and the evening job finishes anything left, within the free 25 price requests a day.
       </p>
     </div>
   );
 }
 
-function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, prices, weekly, refreshServer, mode = "view", goData }) {
+function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, prices, weekly, rebuilt, historyStatus, refreshServer, mode = "view", goData }) {
   const today = toDayKey(new Date());
   const [range, setRange] = useState("1y");
   const [msg, setMsg] = useState(null);
@@ -3207,8 +3199,8 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
   const [typed, setTyped] = useState({});            // per account: { date, value }
   const [newAcct, setNewAcct] = useState("");
 
-  // what the chart shows, one value per account per day: typed beats priced, priced beats an imported file
-  const all = useMemo(() => combine(priced, balances), [priced, balances]);
+  // what the chart shows, one value per account per day: typed beats priced, priced beats an imported file or a rebuilt week
+  const all = useMemo(() => combine([...(priced || []), ...(rebuilt || [])], balances), [priced, rebuilt, balances]);
   const rows = useMemo(() => series(all, accounts), [all, accounts]);
   const shown = useMemo(() => {
     if (range === "all" || !rows.length) return rows;
@@ -3228,31 +3220,102 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
     setMsg({ ok: true, text: `${label}: ${r.added} new day${r.added === 1 ? "" : "s"}${r.kept ? `, ${r.kept} kept because you had typed a value for that day` : ""}.` });
   };
 
-  /* importing a file onto an account: a Chase activity file for a balance account, a positions file for a holdings account */
+  /* History: fetch the weekly prices every account's history still needs (in the order that completes
+     the most recent weeks first), then have the server rebuild. Each reply is read, not thrown: a
+     limit reached or a ticker not carried is expected, and must not abort the rest. */
+  const buildHistory = async (accts) => {
+    const queue = [];
+    for (const x of accts.filter((y) => (y.transactions || []).length)) for (const tk of historyNeeds(x, weekly).pending) if (!queue.includes(tk)) queue.push(tk);
+    const notes = [];
+    let fetched = 0;
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        setBusy(`History: weekly prices for ${queue[i]} (${i + 1} of ${queue.length})${i ? " — pausing 13 seconds between requests for the free tier" : ""}`);
+        if (i) await new Promise((res) => setTimeout(res, 13000));
+        const x = await callFn(`/.netlify/functions/prices-sync?weekly=${encodeURIComponent(queue[i])}`, { soft: true });
+        if (x.weeks) { fetched++; continue; }
+        if (x.premium) { notes.push(`the price service now says weekly history needs a paid plan (${x.error})`); break; }
+        if (x.rateLimited) { notes.push(`today's free price requests ran out after ${fetched} of ${queue.length}; the evening job carries on`); break; }
+        notes.push(`${queue[i]}: ${x.error}`);                  // not carried, or a blip: carry on with the rest
+      }
+      setBusy("History: rebuilding…");
+      const rb = await callFn("/.netlify/functions/prices-sync?rebuild=1");
+      await refreshServer();
+      const parts = Object.entries(rb.history || {}).map(([id, st]) => `${accts.find((y) => y.id === id)?.name || id}: ${historyLine(st)}`);
+      setMsg({ ok: Object.values(rb.history || {}).every((st) => !st.waiting), text: `${parts.join(" ")}${notes.length ? ` (${notes.join("; ")})` : ""}` });
+    } catch (e) { setMsg({ ok: false, text: `History: ${e.message || e}` }); }
+    finally { setBusy(""); }
+  };
+
+  /* An E*TRADE transaction download, filed under the account the router chose (or a new one). The
+     accounts are saved and the save confirmed before the rebuild, because the server rebuilds from
+     the saved copy. */
+  const importEtradeTxns = async (route, ea) => {
+    let next = route.create ? [...accounts, route.create] : accounts;
+    const id = route.create ? route.create.id : route.accountId;
+    const target = structuredClone(next.find((x) => x.id === id));
+    const merged = mergeTxns(target.transactions || [], ea.txns);
+    const r = replay(merged.txns);
+    const list = Object.entries(r.end.shares).map(([sym, q]) => `${sym} ${q}`).join(", ");
+    const setHoldings = !r.problems.length && Object.keys(r.end.shares).length > 0 &&
+      confirm(`These transactions say E*TRADE …${ea.acctNo || "?"} (${target.name}) holds:\n\n${list}\nCash ${usd(r.end.cash)}\n\nCheck that against E*TRADE's portfolio page. Use these as its holdings (priced each evening)?`);
+    target.transactions = merged.txns;
+    if (ea.acctNo) { target.acctNo = ea.acctNo; target.acctLabel = ea.label; }
+    if (ea.from && (!target.txnCoverFrom || ea.from < target.txnCoverFrom)) target.txnCoverFrom = ea.from;
+    if (ea.to && (!target.txnCoverTo || ea.to > target.txnCoverTo)) target.txnCoverTo = ea.to;
+    if (setHoldings) { target.kind = "holdings"; target.holdings = Object.entries(r.end.shares).map(([ticker, shares]) => ({ ticker, shares })); target.cash = r.end.cash; }
+    next = next.map((x) => (x.id === id ? target : x));
+    setAccounts(next);
+    if (!(await store.set(KEYS.accounts, next))) throw new Error(`Couldn't save to the database, so the history can't be rebuilt yet (${store.lastError || "unknown reason"}).`);
+    setMsg({ ok: ea.ties !== false && !r.problems.length,
+      text: `${target.name}${route.create ? " (new account)" : ""}: ${merged.added} new transaction${merged.added === 1 ? "" : "s"} (${merged.txns.length} on file, ${fmtDayLabel(r.first)}, ${r.first.slice(0, 4)} to ${fmtDayLabel(r.last)}, ${r.last.slice(0, 4)})` +
+        `${ea.ties === true ? "; they add up to the file's own total" : ea.ties === false ? `; they do NOT add up to the file's total (${usd(ea.sum)} against ${usd(ea.total)})` : ""}.` +
+        `${r.problems.length ? ` ${r.problems[0]}.` : " Building its history now."}` });
+    await buildHistory(next);
+  };
+
+  /* "Import a file" at the top: E*TRADE downloads go to the account their number says, adding one if needed. */
+  const importAny = async (file) => {
+    if (!file) return;
+    const text = await file.text();
+    try {
+      const ea = etradeActivity(text);
+      if (ea) {
+        if (!ea.txns.length) throw new Error("This transaction file has no transactions in it.");
+        const route = routeEtrade(accounts, ea, { balances });
+        if (route.error) throw new Error(route.error);
+        await importEtradeTxns(route, ea);
+        return;
+      }
+      const pos = positionsFrom(text);
+      if (!pos.error && pos.acctNo) {
+        const route = routeEtrade(accounts, { acctNo: pos.acctNo, txns: [] }, { balances });
+        if (route.error) throw new Error(route.error);
+        if (route.ask && !confirm(`This positions download is for E*TRADE account …${pos.acctNo}. File it under ${accounts.find((x) => x.id === route.accountId)?.name}?`)) return;
+        const target = route.create || accounts.find((x) => x.id === route.accountId);
+        if (route.create) setAccounts((cur) => [...cur, route.create]);
+        if (route.claim || route.create) updAcct(target.id, (x) => { x.acctNo = pos.acctNo; x.acctLabel = pos.accountLabel; return x; });
+        await importFile({ ...target, acctNo: pos.acctNo }, file);
+        return;
+      }
+      throw new Error(pos.error && /more than one account/.test(pos.error) ? pos.error : "This file doesn't say which account it belongs to. Use the Import button on that account's own card below.");
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+  };
+
+  /* importing a file onto one account's card */
   const importFile = async (a, file) => {
     if (!file) return;
     const text = await file.text();
     try {
       // a 401(k) participant statement works on any account: its ledger rebuilds the history
       const ps = participantStatement(text);
-      // an E*TRADE transaction history: kept on the account, replayed for holdings and (with weekly prices) its past values
+      // an E*TRADE transaction history: only onto the account it belongs to
       const ea = etradeActivity(text);
       if (ea) {
         if (!ea.txns.length) throw new Error("This transaction file has no transactions in it.");
-        const merged = mergeTxns(a.transactions || [], ea.txns);
-        const r = replay(merged.txns);
-        const list = Object.entries(r.end.shares).map(([sym, q]) => `${sym} ${q}`).join(", ");
-        const setHoldings = !r.problems.length && Object.keys(r.end.shares).length > 0 &&
-          confirm(`These transactions say ${a.name} holds:\n\n${list}\nCash ${usd(r.end.cash)}\n\nCheck that against E*TRADE's portfolio page. Use these as ${a.name}'s holdings (priced each evening)?`);
-        updAcct(a.id, (x) => {
-          x.transactions = merged.txns;
-          if (setHoldings) { x.kind = "holdings"; x.holdings = Object.entries(r.end.shares).map(([ticker, shares]) => ({ ticker, shares })); x.cash = r.end.cash; }
-          return x;
-        });
-        setMsg({ ok: ea.ties !== false && !r.problems.length,
-          text: `${a.name}: ${merged.added} new transaction${merged.added === 1 ? "" : "s"} (${merged.txns.length} on file, ${fmtDayLabel(r.first)}, ${r.first.slice(0, 4)} to ${fmtDayLabel(r.last)}, ${r.last.slice(0, 4)})` +
-            `${ea.ties === true ? "; they add up to the file's own total" : ea.ties === false ? `; they do NOT add up to the file's total (${usd(ea.sum)} against ${usd(ea.total)})` : ""}.` +
-            `${r.problems.length ? ` ${r.problems[0]}.` : " Press Build weekly history to value the past."}` });
+        const g = etradeGuard(a, ea);
+        if (g.refuse) throw new Error(g.refuse);
+        await importEtradeTxns({ accountId: a.id }, ea);
         return;
       }
       if (ps) {
@@ -3273,6 +3336,11 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
       // otherwise a positions file
       const r = positionsFrom(text);
       if (r.error) throw new Error(a.kind === "balance" ? `${chase.error} Nor is it a positions file: ${r.error}` : r.error);
+      if (r.acctNo) {
+        const g = etradeGuard(a, { acctNo: r.acctNo });
+        if (g.refuse) throw new Error(g.refuse);
+        if (!a.acctNo) updAcct(a.id, (x) => { x.acctNo = r.acctNo; x.acctLabel = r.accountLabel; return x; });
+      }
       const day = tradingDay(today);
       const fileValue = r.accountValue ?? (r.holdings.every((h) => h.lastValue) ? r.holdings.reduce((s2, h) => s2 + (h.lastValue || 0), 0) + r.cash : null);
       const valueNote = fileValue != null ? `valued at ${usd(fileValue)}${r.accountValue != null ? " (the account value in the file, cash and options included)" : " from the file"}` : "";
@@ -3299,7 +3367,7 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
       for (let i = 0; i < tickers.length; i++) {
         setBusy(`${a.name}: pricing ${tickers[i]} (${i + 1} of ${tickers.length})${i ? " — pausing between requests for the free tier" : ""}`);
         if (i) await new Promise((r) => setTimeout(r, 13000));
-        const r = await callFn(`/.netlify/functions/prices-sync?ticker=${encodeURIComponent(tickers[i])}`);
+        const r = await callFn(`/.netlify/functions/prices-sync?ticker=${encodeURIComponent(tickers[i])}`, { soft: true });
         done.push(r.price ? `${tickers[i]} ${r.price}` : `${tickers[i]}: ${r.error}`);
         if (r.rateLimited) break;
       }
@@ -3319,6 +3387,13 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
           <h2>Net worth accounts <span className="hint">imports, balances and holdings; the chart is on the Net worth tab</span></h2>
           <div className="body">
             <p className="note">Each account takes its own files: a Chase activity download, a 401(k) participant statement, an E*TRADE positions or transaction download. Type a balance for anything else.</p>
+            <div className="row" style={{ gap: 10, marginTop: 8, alignItems: "center" }}>
+              <label className="ghost" style={{ cursor: "pointer", padding: "6px 12px", border: "1px solid var(--rule)", borderRadius: 6, fontSize: 13, fontWeight: 600 }}>
+                Import an E*TRADE download
+                <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={(e) => { importAny(e.target.files?.[0]); e.target.value = ""; }} />
+              </label>
+              <span className="note" style={{ flex: 1, minWidth: 200 }}>Transactions or positions: each download goes to the account its number belongs to, adding a new account for one you haven't imported before. Other files use the Import button on their account's card.</span>
+            </div>
             {msg && <p className={`note ${msg.ok ? "ok" : "flag"}`} style={{ marginTop: 10 }}>{msg.text}</p>}
             {busy && <p className="note" style={{ marginTop: 6 }}>{busy}</p>}
           </div>
@@ -3373,11 +3448,12 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
         if (mode === "view") return (
           <div key={a.id} className="panel">
             <h2>
-              <span style={{ color: accountColor(i) }}>●</span>&nbsp;{a.name}
+              <span style={{ color: accountColor(i) }}>●</span>&nbsp;{a.name}{a.acctNo && !a.name.includes(a.acctNo) ? <span className="note" style={{ marginLeft: 6 }}>…{a.acctNo}</span> : null}
               <span className="hint">{last ? `${usd(last.value)} · ${fmtDayLabel(last.date)} · ${SOURCE[last.source] || last.source}${last.estimated ? " (estimated)" : ""}` : "no value yet"}</span>
             </h2>
             <div className="body">
               {vestedNote}
+              {(a.transactions || []).length > 0 && <p className="note" style={{ marginBottom: 8 }}><b>History from transactions:</b> {historyLine(historyStatus?.[a.id])}</p>}
               {a.kind === "holdings" && (a.holdings || []).length > 0 && (
                 <table className="sets">
                   <thead><tr><th>Holding</th><th className="num">Shares</th><th className="num">Last price</th><th className="num">Value</th></tr></thead>
@@ -3414,7 +3490,7 @@ function NetWorthTab({ accounts, setAccounts, balances, setBalances, priced, pri
                 <button aria-pressed={a.kind === "balance"} onClick={() => updAcct(a.id, (x) => { x.kind = "balance"; return x; })}>Balance only</button>
               </div>
               {vestedNote}
-              {(a.transactions || []).length > 0 && <TxnHistoryBlock a={a} weekly={weekly} busy={busy} setBusy={setBusy} setMsg={setMsg} addBalances={addBalances} refreshServer={refreshServer} />}
+              {(a.transactions || []).length > 0 && <TxnHistoryBlock a={a} status={historyStatus?.[a.id]} weekly={weekly} busy={busy} onBuild={() => buildHistory(accounts)} />}
               {a.kind === "holdings" && (
                 <>
                   <table className="sets">
@@ -4949,7 +5025,7 @@ function IntakeDash({ doses, sleep, sessions, days, settings, range }) {
 /* ================================================================== */
 
 function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts, setBalances, setDoses, setDays, setSpend, settings, setSettings, resetAll, storageOk,
-               section, setSection, priced, prices, weekly, refreshServer }) {
+               section, setSection, priced, prices, weekly, rebuilt, historyStatus, refreshServer }) {
   const [ownSection, setOwnSection] = useState("connections");
   const sec = section || ownSection, setSec = setSection || setOwnSection;
   const [source, setSource] = useState("garmin");
@@ -5132,7 +5208,7 @@ function Data({ state, setSleep, setSessions, setLifts, setLiftDays, setAccounts
       <SpendImport spend={state.spend} setSpend={setSpend} settings={settings} />
 
       <NetWorthTab mode="setup" accounts={state.accounts} setAccounts={setAccounts} balances={state.balances} setBalances={setBalances}
-                   priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} />
+                   priced={priced} prices={prices} weekly={weekly} rebuilt={rebuilt} historyStatus={historyStatus} refreshServer={refreshServer} />
       </>
       )}
 
@@ -5560,6 +5636,8 @@ export default function HealthLog({ email, onSignOut }) {
   const [priced, setPriced] = useState([]);          // written by the server each evening; never saved from here
   const [prices, setPrices] = useState({});
   const [weekly, setWeekly] = useState({});           // weekly closes for rebuilding past values; written by the server
+  const [rebuilt, setRebuilt] = useState([]);         // history rebuilt from transactions; written by the server
+  const [historyStatus, setHistoryStatus] = useState({});
   const [days, setDays] = useState([]);
   const [spend, setSpend] = useState([]);
   const [planned, setPlanned] = useState([]);   // the training plan, once generated: editable records
@@ -5568,15 +5646,18 @@ export default function HealthLog({ email, onSignOut }) {
 
   useEffect(() => {
     (async () => {
-      const [d, s, se, l, st, dy, sp, pl, wl, ld, lr, ac, bl, pb, px, wk] = await Promise.all([
+      const [d, s, se, l, st, dy, sp, pl, wl, ld, lr, ac, bl, pb, px, wk, rbl, hst] = await Promise.all([
         store.get(KEYS.doses), store.get(KEYS.sleep), store.get(KEYS.sessions),
         store.get(KEYS.lifts), store.get(KEYS.settings), store.get(KEYS.days), store.get(KEYS.spend),
         store.get(KEYS.plan), store.get(KEYS.wellness), store.get(KEYS.liftDays), store.get(KEYS.liftDraft),
         store.get(KEYS.accounts), store.get(KEYS.balances), store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.weekly),
+        store.get(KEYS.rebuilt), store.get(KEYS.historyStatus),
       ]);
       if (wk) setWeekly(wk);
+      if (rbl) setRebuilt(rbl);
+      if (hst) setHistoryStatus(hst);
       setAccounts(Array.isArray(ac) && ac.length ? ac : DEFAULT_ACCOUNTS);
-      if (bl) setBalances(bl);
+      if (bl) setBalances(bl.filter((b) => b.source !== "rebuilt"));   // rebuilt history now lives on the server
       if (pb) setPriced(pb);
       if (px) setPrices(px);
       setLiftDays(Array.isArray(ld) && ld.length ? ld : DEFAULT_DAYS);
@@ -5617,11 +5698,13 @@ export default function HealthLog({ email, onSignOut }) {
   useEffect(() => { save(KEYS.balances, balances); }, [balances, save]);
   // re-read what the server wrote (prices, priced balances) after "Price now" and when the tab comes back
   const refreshServer = async () => {
-    const [pb, px, wk] = await Promise.all([store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.weekly)]);
+    const [pb, px, wk, rbl, hst] = await Promise.all([store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.weekly), store.get(KEYS.rebuilt), store.get(KEYS.historyStatus)]);
     if (pb) setPriced(pb);
     if (px) setPrices(px);
     if (wk) setWeekly(wk);
-    return { priced: pb, prices: px, weekly: wk };
+    if (rbl) setRebuilt(rbl);
+    if (hst) setHistoryStatus(hst);
+    return { priced: pb, prices: px, weekly: wk, rebuilt: rbl, historyStatus: hst };
   };
   useEffect(() => { save(KEYS.days, days); }, [days, save]);
   useEffect(() => { save(KEYS.spend, spend); }, [spend, save]);
@@ -5636,7 +5719,9 @@ export default function HealthLog({ email, onSignOut }) {
     const refresh = async () => {
       if (document.visibilityState !== "visible" || Date.now() < quiet.current) return;
       try {
-        const [sl, dy, wl, pb, px] = await Promise.all([store.get(KEYS.sleep), store.get(KEYS.days), store.get(KEYS.wellness), store.get(KEYS.pricedBalances), store.get(KEYS.prices)]);
+        const [sl, dy, wl, pb, px, rbl, hst] = await Promise.all([store.get(KEYS.sleep), store.get(KEYS.days), store.get(KEYS.wellness), store.get(KEYS.pricedBalances), store.get(KEYS.prices), store.get(KEYS.rebuilt), store.get(KEYS.historyStatus)]);
+        if (rbl) setRebuilt((cur) => (JSON.stringify(cur) === JSON.stringify(rbl) ? cur : rbl));
+        if (hst) setHistoryStatus((cur) => (JSON.stringify(cur) === JSON.stringify(hst) ? cur : hst));
         if (pb) setPriced((cur) => (JSON.stringify(cur) === JSON.stringify(pb) ? cur : pb));
         if (px) setPrices((cur) => (JSON.stringify(cur) === JSON.stringify(px) ? cur : px));
         if (Date.now() < quiet.current) return;
@@ -5729,7 +5814,7 @@ export default function HealthLog({ email, onSignOut }) {
         {tab === "overview" && <Boundary where="Overview"><Overview doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} goLog={goLog} /></Boundary>}
         {tab === "sleep" && <Boundary where="Sleep"><SleepDash doses={doses} sleep={sleep} sessions={sessions} days={days} settings={settings} range={range} /></Boundary>}
         {tab === "networth" && <Boundary where="Net worth"><NetWorthTab accounts={accounts} setAccounts={setAccounts} balances={balances} setBalances={setBalances}
-          priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} goData={goData} /></Boundary>}
+          priced={priced} prices={prices} weekly={weekly} rebuilt={rebuilt} historyStatus={historyStatus} refreshServer={refreshServer} goData={goData} /></Boundary>}
         {tab === "lifting" && <Boundary where="Lifting"><LiftingTab lifts={lifts} setLifts={setLifts} liftDays={liftDays} setLiftDays={setLiftDays}
           draft={liftDraft} setDraft={setLiftDraft} settings={settings} planned={planned} startRequest={liftStart} clearStartRequest={() => setLiftStart(null)} /></Boundary>}
         {tab === "training" && <Boundary where="Training"><TrainingDash sessions={sessions} days={days} doses={doses} sleep={sleep} settings={settings} setSettings={setSettings} range={range} /></Boundary>}
@@ -5761,7 +5846,7 @@ export default function HealthLog({ email, onSignOut }) {
           <Data state={{ doses, sleep, sessions: manualSessions, lifts, liftDays, accounts, balances, days, spend, plan: planned, settings }} setLiftDays={setLiftDays} setAccounts={setAccounts} setBalances={setBalances} setSleep={setSleep} setSessions={setManualSessions}
                 setLifts={setLifts} setDoses={setDoses} setDays={setDays} setSpend={setSpend} settings={settings} setSettings={setSettings}
                 resetAll={resetAll} storageOk={storageOk} section={dataSection} setSection={setDataSection}
-                priced={priced} prices={prices} weekly={weekly} refreshServer={refreshServer} />
+                priced={priced} prices={prices} weekly={weekly} rebuilt={rebuilt} historyStatus={historyStatus} refreshServer={refreshServer} />
           </Boundary>
         )}
       </div>

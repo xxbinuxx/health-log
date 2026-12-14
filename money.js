@@ -74,13 +74,24 @@ export function positionsFrom(text) {
   }
   // E*TRADE puts an account summary above the positions, with the value it calculates itself
   // (cash, options and margin included). That is the account's exact value, so it is kept.
-  let accountValue = null;
+  let accountValue = null, accountLabel = null, summaryRows = 0;
   for (let i = 0; i < (hi < 0 ? lines.length : hi); i++) {
     const c = split(lines[i]).map((x) => x.toLowerCase());
     const k = c.findIndex((x) => /^(net account value|total account value|account value)( \$)?$/.test(x));
-    if (k >= 0 && lines[i + 1]) { const v = num(split(lines[i + 1])[k]); if (v != null) { accountValue = v; break; } }
+    if (k < 0) continue;
+    const ka = c.findIndex((x) => x === "account");
+    for (let j = i + 1; j < lines.length; j++) {
+      const row = split(lines[j]);
+      if (row.every((x) => !x)) break;
+      const v = num(row[k]);
+      if (v == null) break;
+      summaryRows++;
+      if (summaryRows === 1) { accountValue = v; accountLabel = ka >= 0 ? row[ka] : null; }
+    }
+    break;
   }
-  if (hi < 0) return accountValue != null ? { holdings: [], cash: 0, accountValue } : { error: "Couldn't find a table with Symbol and Shares (or Quantity) columns in this file." };
+  if (summaryRows > 1) return { error: "This positions file covers more than one account. Download one account at a time from E*TRADE." };
+  if (hi < 0) return accountValue != null ? { holdings: [], cash: 0, accountValue, accountLabel, acctNo: acctNoOf(accountLabel) } : { error: "Couldn't find a table with Symbol and Shares (or Quantity) columns in this file." };
   const iSym = h.indexOf("symbol");
   const iQty = h.findIndex((c) => /^(shares|quantity|qty( #)?)$/.test(c));
   const iVal = h.findIndex((c) => /^(total value|market value|value( \$)?|current value)$/.test(c));
@@ -109,7 +120,7 @@ export function positionsFrom(text) {
     holdings.set(sym, cur);
   }
   if (!holdings.size && !cash && !fixed.length && accountValue == null) return { error: "Found the table but no positions in it." };
-  return { holdings: [...[...holdings.values()].map((x) => ({ ...x, shares: Math.round(x.shares * 1e6) / 1e6 })), ...fixed.map((x) => ({ ...x, lastValue: x.fixedValue }))], cash: Math.round(cash * 100) / 100, unpriceable: fixed.length, accountValue };
+  return { holdings: [...[...holdings.values()].map((x) => ({ ...x, shares: Math.round(x.shares * 1e6) / 1e6 })), ...fixed.map((x) => ({ ...x, lastValue: x.fixedValue }))], cash: Math.round(cash * 100) / 100, unpriceable: fixed.length, accountValue, accountLabel, acctNo: acctNoOf(accountLabel) };
 }
 
 /* What a holdings account is worth at a set of prices. A ticker with no price is reported, not
@@ -327,8 +338,11 @@ export function etradeActivity(text) {
   const seen = new Map();
   for (const t of txns) { const k = `${t.date}|${t.type}|${t.symbol}|${t.qty}|${t.amount}|${t.desc}`; const n = (seen.get(k) || 0) + 1; seen.set(k, n); t.id = `${k}|${n}`; }
   const sum = Math.round(txns.reduce((s, t) => s + t.amount, 0) * 100) / 100;
-  return { label, from, to, total, sum, ties: total == null ? null : Math.abs(sum - total) < 0.01, txns };
+  return { label, acctNo: acctNoOf(label), from, to, total, sum, ties: total == null ? null : Math.abs(sum - total) < 0.01, txns };
 }
+
+/* "Long Equities and ETFs -3157" or "Individual Brokerage -1234" -> "3157" / "1234" */
+export const acctNoOf = (label) => (String(label || "").match(/-\s*(\d{3,})\s*$/) || [])[1] || null;
 
 /* Merge a new download into what is already on file (oldest first). */
 export function mergeTxns(existing, incoming) {
@@ -370,7 +384,7 @@ export function replay(txns) {
   }
   const last = txns.length ? txns[txns.length - 1].date : null;
   // only tickers held over at least one Friday need weekly prices (a same-day round trip never does)
-  const held = new Set();
+  const held = new Set(), heldWeeks = {}, weekSets = [], weekDates = [];
   if (txns.length) {
     const d = new Date(`${txns[0].date}T12:00:00Z`);
     while (d.getUTCDay() !== 5) d.setUTCDate(d.getUTCDate() + 1);
@@ -379,22 +393,35 @@ export function replay(txns) {
     for (; d <= stop; d.setUTCDate(d.getUTCDate() + 7)) {
       const key = d.toISOString().slice(0, 10);
       for (; k < txns.length && txns[k].date <= key; k++) { const t = txns[k]; if (!t.qty || t.option) continue; const s2 = alias[t.symbol] || t.symbol; st[s2] = (st[s2] || 0) + t.qty; }
-      for (const [s2, q] of Object.entries(st)) if (Math.abs(q) > 1e-6) held.add(s2);
+      const wk = [];
+      for (const [s2, q] of Object.entries(st)) if (Math.abs(q) > 1e-6) { held.add(s2); heldWeeks[s2] = (heldWeeks[s2] || 0) + 1; wk.push(s2); }
+      weekSets.push(wk); weekDates.push(key);
     }
   }
   const tickers = [...held].filter((s2) => /^[A-Z][A-Z0-9.\-]{0,9}$/.test(s2)).sort();
-  return { alias, problems, stateAt, end: last ? stateAt(last) : { shares: {}, options: {}, cash: 0 }, first: txns[0]?.date || null, last, tickers };
+  return { alias, problems, stateAt, end: last ? stateAt(last) : { shares: {}, options: {}, cash: 0 }, first: txns[0]?.date || null, last, tickers, heldWeeks, weekSets, weekDates };
 }
 
 /* The account's value at each weekly close since its first transaction. A week where a holding has
    no price is left out (and named) rather than valued at zero; an option open over a weekend is
    counted at what was paid for it, and flagged. */
-export function weeklyHistory(txns, weekly, { until } = {}) {
+export function weeklyHistory(txns, weekly, { until, unpriceable = [] } = {}) {
   const r = replay(txns);
   if (!r.first) return { points: [], skipped: [], r };
   const end = until || r.last;
-  const dates = [...new Set(Object.values(weekly || {}).flatMap((w) => Object.keys(w?.closes || {})))].filter((d) => d >= r.first && d <= end).sort();
+  let dates = [...new Set(Object.values(weekly || {}).flatMap((w) => Object.keys(w?.closes || {})))].filter((d) => d >= r.first && d <= end).sort();
+  if (!dates.length) {                                                       // no weekly prices at all yet: plain Fridays
+    const d = new Date(`${r.first}T12:00:00Z`); while (d.getUTCDay() !== 5) d.setUTCDate(d.getUTCDate() + 1);
+    for (; d.toISOString().slice(0, 10) <= end; d.setUTCDate(d.getUTCDate() + 7)) dates.push(d.toISOString().slice(0, 10));
+  }
+  // for a ticker the price service cannot price at all: the nearest trade price in the file
+  // (the last one on or before the week, else the first after it), flagged as an approximation
+  const fallback = new Set(unpriceable);
+  const tradePrices = {};
+  for (const t of txns) if (!t.option && t.price > 0 && t.symbol) { const s2 = r.alias[t.symbol] || t.symbol; (tradePrices[s2] ||= []).push([t.date, t.price]); }
+  const tradePriceOn = (sym, d) => { const list = tradePrices[sym]; if (!list) return null; const before = list.filter(([x]) => x <= d).pop(); return (before || list[0])[1]; };
   const priceOn = (sym, d) => {
+    if (fallback.has(sym)) return tradePriceOn(sym, d);
     const closes = weekly?.[sym]?.closes; if (!closes) return null;
     if (closes[d] != null) return closes[d];
     const back = new Date(`${d}T12:00:00Z`); back.setUTCDate(back.getUTCDate() - 10);
@@ -408,7 +435,123 @@ export function weeklyHistory(txns, weekly, { until } = {}) {
     if (missing.length) { skipped.push({ date: d, missing }); continue; }
     const optCost = Object.values(s.options).reduce((x, o) => x + o.cost, 0);
     const value = Object.entries(s.shares).reduce((x, [sym, q]) => x + q * priceOn(sym, d), 0) + s.cash + optCost;
-    points.push({ date: d, value: Math.round(value * 100) / 100, ...(Object.keys(s.options).length ? { options: Object.keys(s.options) } : {}) });
+    const approx = Object.keys(s.shares).filter((sym) => fallback.has(sym));
+    points.push({ date: d, value: Math.round(value * 100) / 100, ...(Object.keys(s.options).length ? { options: Object.keys(s.options) } : {}), ...(approx.length ? { approx } : {}) });
   }
   return { points, skipped, r };
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Several E*TRADE accounts, and rebuilding each one's history          */
+/* ------------------------------------------------------------------ */
+
+/* Was the account empty when the download's coverage starts? Only when the file proves it: the
+   coverage begins before the first transaction, the replay never goes negative, and that first
+   transaction puts money or shares in (a deposit or transfer). Then the account was worth $0
+   from the start of the coverage until it was funded, which is a fact, not a guess. */
+export function openedAt(txns, coverFrom) {
+  if (!txns?.length || !coverFrom) return null;
+  const r = replay(txns);
+  const first = txns[0];
+  const funding = /deposit|transfer/i.test(first.type) && (first.amount > 0 || first.qty > 0);
+  if (r.problems.length || !funding || !(coverFrom < first.date)) return null;
+  return coverFrom;
+}
+
+/* Which account an E*TRADE file belongs to. By account number first; an account with no number yet
+   is claimed if it already holds some of these same transactions, or if it is the empty starting
+   E*TRADE account; otherwise a new account is made. */
+export function routeEtrade(accounts, file, { balances = [] } = {}) {
+  if (!file.acctNo) return { error: "This file doesn't say which E*TRADE account it is for, so import it from that account's own card." };
+  const byNo = accounts.find((a) => a.acctNo === file.acctNo);
+  if (byNo) return { accountId: byNo.id };
+  const ids = new Set((file.txns || []).map((t) => t.id));
+  const overlapping = accounts.find((a) => !a.acctNo && (a.transactions || []).some((t) => ids.has(t.id)));
+  if (overlapping) return { accountId: overlapping.id, claim: true };
+  const isEtrade = (a) => a.id === "etrade" || /e\*?trade/i.test(a.name || "");
+  const emptyStarter = accounts.find((a) => !a.acctNo && isEtrade(a) && !(a.transactions || []).length && !(a.holdings || []).length && !balances.some((b) => b.accountId === a.id));
+  if (emptyStarter) return { accountId: emptyStarter.id, claim: true };
+  if (!(file.txns || []).length) {
+    // a positions download has no transactions to match on: if exactly one E*TRADE account has no number
+    // yet, it is probably that one, so offer it (asking first); with several, nothing is guessed
+    const unnumbered = accounts.filter((a) => !a.acctNo && isEtrade(a));
+    if (unnumbered.length === 1) return { accountId: unnumbered[0].id, claim: true, ask: true };
+    if (unnumbered.length > 1) return { error: `Several E*TRADE accounts have no account number yet, so this …${file.acctNo} download can't be filed safely. Import it from the right account's card.` };
+  }
+  return { create: { id: newAccountId(), name: `E*TRADE …${file.acctNo}`, kind: "holdings", group: "investments", holdings: [], cash: 0 } };
+}
+
+/* Importing an E*TRADE file onto one particular account's card: fine if the numbers match or the
+   account has none yet; refused if it is clearly another account's file. */
+export function etradeGuard(account, file) {
+  if (!file.acctNo) return { ok: true };
+  if (account.acctNo && account.acctNo !== file.acctNo) return { refuse: `This file is for E*TRADE account …${file.acctNo}, but ${account.name} is account …${account.acctNo}. Use "Import an E*TRADE download" at the top of this section: it files each download under its own account, adding one if needed.` };
+  if (!account.acctNo && (account.transactions || []).length && file.txns?.length) {
+    const ids = new Set(file.txns.map((t) => t.id));
+    if (!account.transactions.some((t) => ids.has(t.id))) return { refuse: `${account.name} already holds a different account's transactions, and none of them appear in this file (account …${file.acctNo}). Use "Import an E*TRADE download" at the top of this section to file it under its own account.` };
+  }
+  return { ok: true, claim: !account.acctNo };
+}
+
+/* The tickers an account's history still needs weekly prices for, and those the service cannot price. */
+export function historyNeeds(account, weekly) {
+  const r = replay(account.transactions || []);
+  // prices fetched earlier go stale: if a ticker's last weekly close is more than a week before the end
+  // of what the downloads now cover, and it was still held after that, its prices need fetching again
+  const coverTo = account.txnCoverTo || r.last;
+  const lastClose = (t) => Object.keys(weekly?.[t]?.closes || {}).sort().pop();
+  const stale = (t) => {
+    const lc = lastClose(t); if (!lc || !coverTo) return false;
+    const cut = new Date(`${lc}T12:00:00Z`); cut.setUTCDate(cut.getUTCDate() + 7);
+    const after = cut.toISOString().slice(0, 10);
+    return r.weekDates.some((d, i) => d > after && d <= coverTo && r.weekSets[i].includes(t));
+  };
+  const have = r.tickers.filter((t) => weekly?.[t]?.closes && !stale(t));
+  const failed = r.tickers.filter((t) => !weekly?.[t]?.closes && weekly?.[t]?.definitive);
+  const refresh = r.tickers.filter((t) => weekly?.[t]?.closes && stale(t));
+  // The order to fetch in. A week can only be valued once every ticker held that week has prices, so
+  // each next ticker is the one that completes the most weeks; on a tie, the one held most recently.
+  // If the free daily limit stops a run partway, the history is then as complete as it can be, and it
+  // fills in backwards from today.
+  const avail = new Set([...have, ...failed]);
+  const remaining = r.tickers.filter((t) => !avail.has(t));
+  const lastHeld = {};
+  r.weekSets.forEach((wk, i) => wk.forEach((t) => { lastHeld[t] = i; }));
+  const complete = (set) => r.weekSets.filter((wk) => wk.every((t) => set.has(t))).length;
+  const pending = [];
+  while (remaining.length) {
+    let best = null, bestScore = -1;
+    for (const t of remaining) {
+      avail.add(t); const score = complete(avail); avail.delete(t);
+      if (score > bestScore || (score === bestScore && ((lastHeld[t] ?? -1) > (lastHeld[best] ?? -1) || ((lastHeld[t] ?? -1) === (lastHeld[best] ?? -1) && t < best)))) { best = t; bestScore = score; }
+    }
+    pending.push(best); avail.add(best); remaining.splice(remaining.indexOf(best), 1);
+  }
+  return { tickers: r.tickers, have, failed, pending, refresh, heldWeeks: r.heldWeeks };
+}
+
+/* One account's rebuilt history and a plain status for it. Weeks needing a ticker still waiting for
+   prices are left for later rather than valued wrongly; a ticker the service cannot price at all is
+   valued at your own trade prices and those weeks are marked approximate. */
+export function rebuildAccount(account, weekly) {
+  const txns = account.transactions || [];
+  const need = historyNeeds(account, weekly);
+  // up to the end of what the downloads cover (after that, trades you haven't downloaded yet are unknown)
+  const h = weeklyHistory(txns, weekly, { unpriceable: need.failed, until: account.txnCoverTo || undefined });
+  const opened = openedAt(txns, account.txnCoverFrom);
+  const points = h.points.map((p) => ({ date: p.date, accountId: account.id, value: p.value, source: "rebuilt", estimated: true, ...(p.approx ? { approx: p.approx } : {}) }));
+  if (opened && !points.some((p) => p.date <= opened)) points.unshift({ date: opened, accountId: account.id, value: 0, source: "rebuilt", opening: true });
+  const weeks = h.points.length + h.skipped.length;
+  return {
+    points,
+    status: {
+      weeks, built: h.points.length, waiting: h.skipped.length,
+      from: h.points[0]?.date || null, to: h.points[h.points.length - 1]?.date || null,
+      pending: need.pending, failed: need.failed, tickers: need.tickers.length,
+      approxWeeks: h.points.filter((p) => p.approx).length, opened,
+      problems: h.r.problems,
+      builtFrom: { txns: txns.length, coverTo: account.txnCoverTo || null },
+    },
+  };
 }

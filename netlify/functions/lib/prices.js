@@ -33,7 +33,8 @@ export async function weekly(symbol, { signal } = {}) {
     return { symbol, rateLimited: /rate|frequency|per day/i.test(msg) && !/premium/i.test(msg), premium: /premium/i.test(msg), error: msg.slice(0, 200) };
   }
   const series = j?.["Weekly Time Series"];
-  if (!series) return { symbol, error: j?.["Error Message"] ? "no such ticker at the price service" : "no weekly prices for this ticker" };
+  // definitive: the service answered and has nothing for this ticker (as opposed to a limit or an outage)
+  if (!series) return { symbol, definitive: true, error: j?.["Error Message"] ? "no such ticker at the price service" : "no weekly prices for this ticker" };
   const closes = {};
   for (const [d, v] of Object.entries(series)) if (d >= "2020-01-01") { const c = Number(v["4. close"]); if (Number.isFinite(c)) closes[d] = c; }
   const ds = Object.keys(closes).sort();

@@ -22,6 +22,11 @@
 [functions."garmin-nightly"]
   schedule = "0 15-22 * * *"
 
+# Net worth: weekday evenings after the US close (22:00-23:45 UTC is 5-6:45pm New York in winter,
+# 6-7:45pm in summer). Every 15 minutes, two tickers at a time, to stay inside the free price tier.
+[functions."prices-nightly"]
+  schedule = "*/15 22-23 * * 1-5"
+
 # Send every other path to the app so refreshing the page never 404s.
 [[redirects]]
   from = "/*"

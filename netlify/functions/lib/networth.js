@@ -3,7 +3,7 @@
    are written only by the browser. Keeping them apart means neither can overwrite the other. */
 import { valueHoldings } from "../../../money.js";
 
-export const ACCOUNTS = "hl2:accounts", PRICES = "hl2:prices", PRICED = "hl2:pricedBalances";
+export const ACCOUNTS = "hl2:accounts", PRICES = "hl2:prices", PRICED = "hl2:pricedBalances", WEEKLY = "hl2:weekly";
 
 export async function getKey(db, userId, key, fallback) {
   const { data } = await db.from("hl_store").select("value").eq("user_id", userId).eq("key", key).maybeSingle();

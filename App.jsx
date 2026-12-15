@@ -4,7 +4,7 @@ import { store } from "./storage";
 import { supabase } from "./supabase";
 import { parseNotes } from "./notesImport";
 import { parseRocketMoney, resolveBuckets, spendByDay, SPEND_BUCKETS, DEFAULT_SPEND_SETTINGS } from "./spendImport";
-import { buildPlan, DEFAULT_PREFS, RACE_TYPES, raceType, bestFromRaces, parseTime, paceGuide, sessionPace } from "./plan";
+import { buildPlan, DEFAULT_PREFS, RACE_TYPES, raceType, bestFromRaces, parseTime, paceGuide, sessionPace, applyPlanOps } from "./plan";
 import { RACE_WINDOWS, nextOpening, openingSoon, openingInstant, icsFor } from "./majors";
 import { runBackfill, cooldownFor, estimate, DEFAULT_GAP_MS } from "./garminBackfill";
 import { mergeRemoteByDate, changedFields } from "./mergeRemote";
@@ -4243,46 +4243,7 @@ function PlanChat({ settings, setSettings, planned, setPlanned }) {
   const today = toDayKey(new Date());
 
   const apply = (ops) => {
-    const rows = [...(planned || [])];
-    const at = (d) => rows.findIndex((r) => r.date === d);
-    const done = [], refused = [];
-    const raceDate = settings.race?.date;
-    for (const op of ops) {
-      if (op.date && op.date < today) { refused.push(`${op.date} has already happened`); continue; }
-      if (op.date === raceDate || op.to === raceDate || op.from === raceDate) { refused.push("race day cannot be changed"); continue; }
-      if (op.op === "setDay") {
-        const i = at(op.date);
-        const keepLift = op.lift === undefined || (i >= 0 && op.lift === rows[i].lift);
-        const row = { date: op.date, kind: op.kind || "run", title: op.title || "Run",
-          miles: op.miles ?? null, pace: null, note: op.note || "",
-          lift: op.lift ?? (i >= 0 ? rows[i].lift ?? null : null),
-          liftNote: keepLift && i >= 0 ? rows[i].liftNote ?? null : null,
-          zone: undefined, rep: undefined, goalPace: undefined,          // re-read from the new title
-          edited: true };
-        if (i >= 0) rows[i] = { ...rows[i], ...row }; else rows.push(row);
-        done.push(`${op.date}: ${row.title}${row.miles ? ` ${row.miles}` : ""}${row.lift ? ` + ${row.lift}` : ""}`);
-      } else if (op.op === "moveDay") {
-        const a = at(op.from), b = at(op.to);
-        if (a < 0) { refused.push(`nothing planned on ${op.from}`); continue; }
-        const body = (r) => ({ kind: r.kind, title: r.title, miles: r.miles, pace: r.pace, note: r.note, zone: r.zone, rep: r.rep, goalPace: r.goalPace });
-        const A = body(rows[a]);
-        const B = b >= 0 ? body(rows[b]) : { kind: "rest", title: "Rest", miles: null, pace: null, note: "", zone: null, rep: undefined, goalPace: undefined };
-        rows[a] = { ...rows[a], ...B, edited: true };
-        if (b >= 0) rows[b] = { ...rows[b], ...A, edited: true };
-        else rows.push({ date: op.to, ...A, edited: true });
-        done.push(`swapped ${op.from} and ${op.to}`);
-      } else if (op.op === "scaleWeek") {
-        const mon = op.monday;
-        const f = Number(op.factor);
-        if (!(f > 0.4 && f < 1.8)) { refused.push("that is too big a change to a week"); continue; }
-        for (let i = 0; i < rows.length; i++) {
-          if (rows[i].date >= mon && rows[i].date < addDays(mon, 7) && rows[i].date >= today && rows[i].miles) {
-            rows[i] = { ...rows[i], miles: round(rows[i].miles * f, 1), edited: true };
-          }
-        }
-        done.push(`week of ${mon} scaled by ${f}`);
-      } else refused.push(`"${op.op}" is not something I can do`);
-    }
+    const { rows, done, refused } = applyPlanOps(planned, ops, { today, raceDate: settings.race?.date });
     if (done.length) setPlanned(rows);
     return { done, refused };
   };

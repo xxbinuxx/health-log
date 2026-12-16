@@ -147,6 +147,18 @@ export function checkProject(root = process.cwd()) {
     }
   }
 
+  // owner only: a function that walks every account, or acts for whoever is signed in while using the
+  // owner's keys (Garmin, the price feed), must limit itself to OWNER_EMAIL. Otherwise one person's data
+  // and keys serve every account that exists, which is how a Garmin pull once copied the owner's
+  // health data into strangers' accounts and the morning email went to them.
+  for (const f of fs.readdirSync(path.join(root, "netlify/functions")).filter((x) => x.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(root, "netlify/functions", f), "utf8");
+    if (/listUsers\(/.test(src) && !/ownersOf\(/.test(src)) errors.push(`netlify/functions/${f} goes through every account (listUsers) without ownersOf(...). Limit it to the owner, or it acts for every account that exists.`);
+    if (/userFromRequest\(/.test(src) && /(garmin|prices)\.js"/.test(src) && !/isOwner\(/.test(src)) errors.push(`netlify/functions/${f} uses the owner's Garmin or price key for whoever is signed in. Add an isOwner(user) check.`);
+  }
+  if (/brief-test/.test(fs.readdirSync(path.join(root, "netlify/functions")).join(" ")) && !/BRIEF_TEST_KEY/.test(fs.readFileSync(path.join(root, "netlify/functions/brief-test.js"), "utf8")))
+    errors.push("netlify/functions/brief-test.js has no BRIEF_TEST_KEY check, so anyone with the address can read or send the brief.");
+
   // 4. scheduled functions cannot be called by URL, so the browser must not call one
   let toml = "";
   try { toml = fs.readFileSync(path.join(root, "netlify.toml"), "utf8"); } catch { errors.push("netlify.toml is missing."); }

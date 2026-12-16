@@ -3,7 +3,7 @@
 // It runs every 15 minutes for two hours and prices at most two tickers a run, 13 seconds apart,
 // which keeps inside the free tier's 5-a-minute and 25-a-day limits and Netlify's 30-second cap.
 // Each ticker is priced once a day; once every ticker is done, the accounts are valued.
-import { admin } from "./lib/shared.js";
+import { admin, ownerEmails, ownersOf, OWNER_MISSING } from "./lib/shared.js";
 import { pricesReady, quote, weekly } from "./lib/prices.js";
 import { ACCOUNTS, PRICES, WEEKLY, HISTORY, getKey, setKey, tickersOf, revalue, rebuildAll, historyQueue, historyStale, budgetLeft, useBudget } from "./lib/networth.js";
 
@@ -15,7 +15,9 @@ export async function runPrices(db, { now = new Date(), gapMs = GAP_MS } = {}) {
   const today = now.toISOString().slice(0, 10);
   const { data: users } = await db.auth.admin.listUsers();
   const out = [];
-  for (const u of users?.users || []) {
+  // the price key and its daily allowance are the owner's
+  if (!ownerEmails().length) { console.log(`prices-nightly: ${OWNER_MISSING}`); return []; }
+  for (const u of ownersOf(users?.users)) {
     try {
       const accounts = await getKey(db, u.id, ACCOUNTS, []);
       const prices = await getKey(db, u.id, PRICES, {});

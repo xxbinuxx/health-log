@@ -5697,6 +5697,25 @@ export default function HealthLog({ email, onSignOut }) {
     const t = setInterval(refresh, 5 * 60 * 1000);
     return () => { document.removeEventListener("visibilitychange", refresh); window.removeEventListener("focus", refresh); window.removeEventListener("hl-refresh", refresh); clearInterval(t); };
   }, [loaded]);
+
+  // A safety net for the scheduled Garmin job: if it hasn't synced in 20 hours when you open the app
+  // (Netlify skipped a run, say), pull the last three days quietly. At most once every three hours on
+  // this device, and the server only allows it for the owner, so anyone else gets nothing.
+  useEffect(() => {
+    if (!loaded) return;
+    (async () => {
+      try {
+        const lastTry = Number(localStorage.getItem("hl-garmin-autosync") || 0);
+        if (Date.now() - lastTry < 3 * 3600e3) return;
+        const st = await store.get("hl2:garminState");
+        const last = st?.at ? Date.parse(st.at) : 0;
+        if (Date.now() - last < 20 * 3600e3 || st?.authFailed) return;
+        localStorage.setItem("hl-garmin-autosync", String(Date.now()));
+        const r = await callFn(`/.netlify/functions/garmin-sync?days=3&skip=bodyBattery,weight`, { soft: true });
+        if (!r.error && !r.rateLimited) window.dispatchEvent(new Event("hl-refresh"));
+      } catch { /* a safety net: never in the way */ }
+    })();
+  }, [loaded]);
   useEffect(() => { save(KEYS.settings, settings); }, [settings, save]);
 
   // Strong sets become lift sessions unless a hand-logged lift already covers that day.

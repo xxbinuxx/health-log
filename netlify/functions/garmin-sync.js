@@ -10,7 +10,7 @@
 // burst gets a 429 and requests a couple of seconds apart do not. So requests are paced,
 // a 429 stops everything rather than being retried, and it is reported as an answer
 // ("rateLimited": true), not an error, so the caller can wait and resume.
-import { admin, json, userFromRequest } from "./lib/shared.js";
+import { admin, json, userFromRequest, isOwner, ownerEmails, OWNER_MISSING, NOT_OWNER } from "./lib/shared.js";
 import {
   garminReady, getToken, pullKind, pullFitnessAge, pullDay, planWindows, makeGate, ENDPOINTS, DETAIL, RateLimited, describe,
   readHeartRate, readSleep, readDaily, readSteps, readStress, readHrv, readBodyBattery, readWeight, readFitnessAge,
@@ -199,6 +199,8 @@ export async function handler(event) {
     const db = admin();
     const user = await userFromRequest(event, db);
     if (!user) return json(401, { error: "Not signed in." });
+    // the Garmin key is the owner's: nobody else may pull with it
+    if (!isOwner(user)) return json(403, { error: ownerEmails().length ? NOT_OWNER : OWNER_MISSING });
 
     // the plan needs no key and makes no request to Garmin
     if (q.plan === "1") {

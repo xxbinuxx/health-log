@@ -5,7 +5,7 @@
 //   ?revalue=1    value the holdings accounts from the stored prices
 //   ?weekly=VTI   fetch one ticker's weekly closes, for rebuilding past values from transactions
 //   ?rebuild=1    rebuild every account's history from the weekly closes on file (no price request)
-import { admin, json, userFromRequest } from "./lib/shared.js";
+import { admin, json, userFromRequest, isOwner, ownerEmails, OWNER_MISSING, NOT_OWNER } from "./lib/shared.js";
 import { pricesReady, quote, weekly } from "./lib/prices.js";
 import { PRICES, WEEKLY, getKey, setKey, revalue, rebuildAll, budgetLeft, useBudget } from "./lib/networth.js";
 
@@ -15,6 +15,7 @@ export async function handler(event) {
     const db = admin();
     const user = await userFromRequest(event, db);
     if (!user) return json(401, { error: "Not signed in." });
+    if (!isOwner(user)) return json(403, { error: ownerEmails().length ? NOT_OWNER : OWNER_MISSING });
     if (q.revalue === "1") return json(200, { accounts: await revalue(db, user.id) });
     if (q.rebuild === "1") return json(200, { history: await rebuildAll(db, user.id) });
     if (!pricesReady()) return json(503, { error: "Prices are not set up: add ALPHAVANTAGE_API_KEY in Netlify (the key is free), then deploy." });

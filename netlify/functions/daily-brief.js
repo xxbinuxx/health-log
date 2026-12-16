@@ -1,5 +1,5 @@
 // Runs on a schedule, once each morning. Reads the log, writes the note, sends the email.
-import { admin, env, json } from "./lib/shared.js";
+import { admin, env, json , ownerEmails, ownersOf, OWNER_MISSING } from "./lib/shared.js";
 import { buildBrief, briefText, briefHtml, briefFacts, briefTextWritten, briefHtmlWritten, WRITER_SYSTEM } from "./lib/brief.js";
 import { chat, groqReady, tryGroq } from "./lib/groq.js";
 
@@ -57,7 +57,11 @@ export async function runBrief(event = {}) {
     console.log(`daily-brief: ${users?.users?.length ?? 0} user(s) found`);
 
     const out = [];
-    for (const u of users.users || []) {
+    // the brief is the owner's: no one else's account gets an email (or anyone's data)
+    if (!ownerEmails().length) { console.log(`daily-brief: ${OWNER_MISSING}`); return json(200, { sent: [], note: OWNER_MISSING }); }
+    const owners = ownersOf(users.users);
+    if ((users.users || []).length > owners.length) console.log(`daily-brief: ${(users.users || []).length - owners.length} other account(s) left alone`);
+    for (const u of owners) {
       const state = await loadAll(db, u.id);
       if (state.settings?.dailyBrief === false) { out.push({ user: u.email, skipped: "turned off" }); continue; }
       if (!state.sleep.length && !state.sessions.length && !state.doses.length) { out.push({ user: u.email, skipped: "nothing logged yet" }); continue; }

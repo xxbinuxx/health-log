@@ -4,6 +4,15 @@ import { createClient } from "@supabase/supabase-js";
 
 export const env = (n) => process.env[n] || "";
 
+/* This app is one person's. Garmin, the price feed and the morning email all run on that person's
+   keys, so they act for OWNER_EMAIL only (one address, or several separated by commas). If it is
+   not set they act for nobody and say why: never for every account that happens to exist. */
+export const ownerEmails = () => env("OWNER_EMAIL").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+export const isOwner = (user) => !!user?.email && ownerEmails().includes(String(user.email).trim().toLowerCase());
+export const ownersOf = (users) => (users || []).filter(isOwner);
+export const OWNER_MISSING = "OWNER_EMAIL is not set in Netlify, so this runs for nobody. Set it to the email you sign in with, then redeploy.";
+export const NOT_OWNER = "This is connected to the app owner's account only.";
+
 // Admin client: bypasses row-level security. Only ever used inside these server functions.
 export function admin() {
   return createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"), {

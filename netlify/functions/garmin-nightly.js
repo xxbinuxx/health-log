@@ -12,7 +12,7 @@
 // Cron cannot express "11am in New York", because the clock changes twice a year. So the
 // schedule fires at every UTC hour that could be 11:00 to 17:00 there, and this function
 // reads the New York clock itself and decides whether to act. Most invocations stop at once.
-import { admin, env } from "./lib/shared.js";
+import { admin, env , ownerEmails, ownersOf, OWNER_MISSING } from "./lib/shared.js";
 import { garminReady } from "./lib/garmin.js";
 import { syncOne, syncDetail, getKey, setKey } from "./garmin-sync.js";
 
@@ -43,7 +43,12 @@ export async function runNightly(db, { now = new Date() } = {}) {
   const tz = tzOf(), at = syncHour(), today = dateIn(now, tz);
   const { data: users } = await db.auth.admin.listUsers();
   const out = [];
-  for (const u of users?.users || []) {
+  // the Garmin key is the owner's: never pull it into anyone else's account
+  if (!ownerEmails().length) { console.log(`garmin-nightly: ${OWNER_MISSING}`); return []; }
+  const owners = ownersOf(users?.users);
+  const others = (users?.users || []).length - owners.length;
+  if (others) console.log(`garmin-nightly: ${others} other account(s) left alone; the key is the owner's`);
+  for (const u of owners) {
     try {
       const [sleep, state] = await Promise.all([getKey(db, u.id, SLEEP, []), getKey(db, u.id, STATE, null)]);
       const rec = sleep.find((s) => s.date === today);
